@@ -1,10 +1,10 @@
 [Unit]
-Description=Run Swarmfolio hourly
+Description=Run Swarmfolio every 5 minutes
 
 [Timer]
-OnCalendar=hourly
-Persistent=true
-RandomizedDelaySec=5m
+OnBootSec=1m
+OnUnitActiveSec=5m
+RandomizedDelaySec=10s
 Unit=swarmfolio.service
 
 [Install]

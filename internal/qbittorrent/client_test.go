@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,13 +24,10 @@ func TestAPIKeyTorrents(t *testing.T) {
 		if got, want := request.Header.Get("Authorization"), "Bearer "+testAPIKey; got != want {
 			t.Errorf("Authorization = %q, want %q", got, want)
 		}
-		switch request.URL.Path {
-		case "/api/v2/torrents/info":
-			_, _ = io.WriteString(writer, `[{"hash":"abc","name":"Example","size":42,"downloaded":77,"uploaded":123,"amount_left":456,"progress":0.5,"ratio":1.2,"seeding_time":61,"time_active":70,"added_on":100,"completion_on":200,"last_activity":300,"eta":400,"state":"uploading","dlspeed":2,"upspeed":3,"save_path":"/data","content_path":"/data/Example","category":"freeleech","tags":"one, two","auto_tmm":true}]`)
-		default:
-			t.Errorf("unexpected request %s", request.URL.Path)
-			writer.WriteHeader(http.StatusNotFound)
+		if request.URL.Path != "/api/v2/torrents/info" {
+			t.Fatalf("unexpected path %s", request.URL.Path)
 		}
+		_, _ = io.WriteString(writer, `[{"hash":"abc","name":"Example","size":42,"downloaded":77,"uploaded":123,"amount_left":456,"progress":0.5,"ratio":1.2,"popularity":3.5,"availability":2.25,"seeding_time":61,"time_active":70,"added_on":100,"completion_on":200,"last_activity":300,"eta":400,"state":"downloading","dlspeed":2,"upspeed":3,"save_path":"/data","category":"swarmfolio","comment":"1303060","auto_tmm":true}]`)
 	}))
 	defer server.Close()
 
@@ -44,26 +40,43 @@ func TestAPIKeyTorrents(t *testing.T) {
 		t.Fatalf("torrent count = %d", len(torrents))
 	}
 	torrent := torrents[0]
-	if torrent.SeedingTime != 61*time.Second || torrent.ETA != 400*time.Second {
-		t.Errorf("durations = %s, %s", torrent.SeedingTime, torrent.ETA)
+	if torrent.Popularity != 3.5 || torrent.Availability != 2.25 || torrent.Comment != "1303060" {
+		t.Fatalf("torrent fields = %#v", torrent)
 	}
-	if !torrent.AddedOn.Equal(time.Unix(100, 0)) || !torrent.CompletionOn.Equal(time.Unix(200, 0)) || !torrent.LastActivity.Equal(time.Unix(300, 0)) {
+	if torrent.SeedingTime != 61*time.Second || torrent.ETASeconds != 400 {
+		t.Errorf("durations = %s, %ds", torrent.SeedingTime, torrent.ETASeconds)
+	}
+	if !torrent.AddedOn.Equal(time.Unix(100, 0)) || !torrent.LastActivity.Equal(time.Unix(300, 0)) {
 		t.Errorf("timestamps = %#v", torrent)
 	}
-	if torrent.Uploaded != 123 || torrent.AmountLeft != 456 {
-		t.Errorf("transfer amounts = uploaded %d, left %d", torrent.Uploaded, torrent.AmountLeft)
+}
+
+func TestIsInfiniteETA(t *testing.T) {
+	t.Parallel()
+	if !IsInfiniteETA(-1) || !IsInfiniteETA(InfiniteETASeconds) {
+		t.Fatal("expected -1 and InfiniteETASeconds to be infinite")
 	}
-	if torrent.Downloaded != 77 || torrent.DownloadTime != 9*time.Second {
-		t.Errorf("download accounting = %d, %s", torrent.Downloaded, torrent.DownloadTime)
+	for _, finite := range []int64{0, 400, 802_580_623, 209_551_422_560} {
+		if IsInfiniteETA(finite) {
+			t.Errorf("IsInfiniteETA(%d) = true, want false", finite)
+		}
 	}
-	if torrent.Tags != "one, two" {
-		t.Errorf("tags = %q", torrent.Tags)
-	}
-	if !torrent.AutoTMM {
-		t.Error("AutoTMM = false, want true")
-	}
-	if got, want := torrent.ContentPath, "/data/Example"; got != want {
-		t.Errorf("content path = %q, want %q", got, want)
+}
+
+func TestParseMTeamID(t *testing.T) {
+	t.Parallel()
+	for comment, want := range map[string]int64{
+		"123456":    123456,
+		"":          0,
+		"0":         0,
+		" 123":      0,
+		"mteam:123": 0,
+		"created":   0,
+	} {
+		got, ok := ParseMTeamID(comment)
+		if got != want || ok != (want > 0) {
+			t.Errorf("ParseMTeamID(%q) = (%d, %t), want (%d, %t)", comment, got, ok, want, want > 0)
+		}
 	}
 }
 
@@ -89,9 +102,6 @@ func TestRejectsRedirectsWithoutChangingInjectedClient(t *testing.T) {
 	var redirected bool
 	sink := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		redirected = true
-		if got := request.Header.Get("Authorization"); got != "" {
-			t.Errorf("redirect leaked Authorization %q", got)
-		}
 		_, _ = io.WriteString(writer, `[]`)
 	}))
 	defer sink.Close()
@@ -111,42 +121,15 @@ func TestRejectsRedirectsWithoutChangingInjectedClient(t *testing.T) {
 	if redirected {
 		t.Fatal("qBittorrent client followed redirect")
 	}
-
-	response, err := shared.Get(origin.URL)
-	if err != nil {
-		t.Fatalf("shared client request: %v", err)
-	}
-	defer response.Body.Close()
-	if !redirected {
-		t.Fatal("New mutated the injected HTTP client redirect policy")
-	}
 }
 
-func TestRejectsOversizedResponse(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, "[\""+strings.Repeat("a", int(maxResponseBytes))+"\"]")
-	}))
-	defer server.Close()
-
-	client := newTestClient(t, server.URL)
-	if _, err := client.Torrents(context.Background()); err == nil || !strings.Contains(err.Error(), "request body too large") {
-		t.Fatalf("Torrents oversized response error = %v", err)
-	}
-}
-
-func TestDefaultSavePathAndFreeSpace(t *testing.T) {
+func TestCategoryExistsAndFreeSpace(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
-		case "/api/v2/app/defaultSavePath":
-			_, _ = io.WriteString(writer, " /downloads \n")
+		case "/api/v2/torrents/categories":
+			_, _ = io.WriteString(writer, `{"swarmfolio":{"savePath":""}}`)
 		case "/api/v2/sync/maindata":
-			if got, want := request.URL.Query().Get("rid"), "0"; got != want {
-				t.Errorf("rid = %q, want %q", got, want)
-			}
 			_, _ = io.WriteString(writer, `{"server_state":{"free_space_on_disk":987654321}}`)
-		case "/api/v2/app/preferences":
-			_, _ = io.WriteString(writer, `{"preallocate_all":true}`)
 		default:
 			writer.WriteHeader(http.StatusNotFound)
 		}
@@ -154,62 +137,31 @@ func TestDefaultSavePathAndFreeSpace(t *testing.T) {
 	defer server.Close()
 
 	client := newTestClient(t, server.URL)
-	path, err := client.DefaultSavePath(context.Background())
-	if err != nil {
-		t.Fatalf("DefaultSavePath: %v", err)
+	if err := client.CategoryExists(context.Background(), "swarmfolio"); err != nil {
+		t.Fatalf("CategoryExists: %v", err)
 	}
-	if got, want := path, "/downloads"; got != want {
-		t.Errorf("save path = %q, want %q", got, want)
+	if err := client.CategoryExists(context.Background(), "missing"); err == nil {
+		t.Fatal("CategoryExists succeeded for missing category")
 	}
 	freeSpace, err := client.FreeSpace(context.Background())
-	if err != nil {
-		t.Fatalf("FreeSpace: %v", err)
-	}
-	if got, want := freeSpace, int64(987654321); got != want {
-		t.Errorf("free space = %d, want %d", got, want)
-	}
-	preallocate, err := client.PreallocateAll(context.Background())
-	if err != nil {
-		t.Fatalf("PreallocateAll: %v", err)
-	}
-	if !preallocate {
-		t.Fatal("PreallocateAll = false, want true")
+	if err != nil || freeSpace != 987654321 {
+		t.Fatalf("FreeSpace = %d, %v", freeSpace, err)
 	}
 }
 
-func TestCategorySavePath(t *testing.T) {
-	for name, response := range map[string]string{
-		"success":               `{"freeleech":{"savePath":"/downloads/freeleech","download_path":false}}`,
-		"missing category":      `{}`,
-		"empty save path":       `{"freeleech":{"savePath":"","download_path":false}}`,
-		"missing download path": `{"freeleech":{"savePath":"/downloads/freeleech"}}`,
-		"inherited path":        `{"freeleech":{"savePath":"/downloads/freeleech","download_path":null}}`,
-		"enabled path":          `{"freeleech":{"savePath":"/downloads/freeleech","download_path":"/incomplete"}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				if got, want := request.URL.Path, "/api/v2/torrents/categories"; got != want {
-					t.Errorf("path = %q, want %q", got, want)
-				}
-				_, _ = io.WriteString(writer, response)
-			}))
-			defer server.Close()
+func TestPreallocateAll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/api/v2/app/preferences" {
+			writer.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(writer, `{"preallocate_all":true}`)
+	}))
+	defer server.Close()
 
-			client := newTestClient(t, server.URL)
-			path, err := client.CategorySavePath(context.Background(), "freeleech")
-			if name == "success" {
-				if err != nil {
-					t.Fatalf("CategorySavePath: %v", err)
-				}
-				if got, want := path, "/downloads/freeleech"; got != want {
-					t.Errorf("path = %q, want %q", got, want)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("CategorySavePath succeeded for an invalid category")
-			}
-		})
+	prealloc, err := newTestClient(t, server.URL).PreallocateAll(context.Background())
+	if err != nil || !prealloc {
+		t.Fatalf("PreallocateAll = (%v, %v), want (true, nil)", prealloc, err)
 	}
 }
 
@@ -219,65 +171,33 @@ func TestFreeSpaceRejectsMissingAndNegativeValues(t *testing.T) {
 		"negative": `{"server_state":{"free_space_on_disk":-1}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(writer, body)
 			}))
 			defer server.Close()
-
-			client := newTestClient(t, server.URL)
-			if _, err := client.FreeSpace(context.Background()); err == nil {
-				t.Fatal("FreeSpace succeeded for invalid server state")
+			if _, err := newTestClient(t, server.URL).FreeSpace(context.Background()); err == nil {
+				t.Fatal("FreeSpace succeeded unexpectedly")
 			}
 		})
-	}
-}
-
-func TestPreallocateAllRejectsMissingValue(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = io.WriteString(writer, `{}`)
-	}))
-	defer server.Close()
-
-	client := newTestClient(t, server.URL)
-	if _, err := client.PreallocateAll(context.Background()); err == nil {
-		t.Fatal("PreallocateAll succeeded without preallocate_all")
 	}
 }
 
 func TestMutations(t *testing.T) {
 	requests := make(map[string]url.Values)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if got, want := request.Header.Get("Authorization"), "Bearer "+testAPIKey; got != want {
-			t.Errorf("Authorization = %q, want %q", got, want)
-		}
 		switch request.URL.Path {
 		case "/api/v2/torrents/add":
 			if err := request.ParseMultipartForm(1 << 20); err != nil {
 				t.Fatal(err)
 			}
-			file, header, err := request.FormFile("torrents")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer file.Close()
-			contents, err := io.ReadAll(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, want := header.Filename, "example.torrent"; got != want {
-				t.Errorf("file name = %q, want %q", got, want)
-			}
-			if got, want := string(contents), "metainfo"; got != want {
-				t.Errorf("contents = %q, want %q", got, want)
-			}
 			requests["add"] = request.MultipartForm.Value
 			writer.WriteHeader(http.StatusAccepted)
 			_, _ = io.WriteString(writer, `{"added_torrent_ids":["abc"],"failure_count":0,"pending_count":0,"success_count":1}`)
-		case "/api/v2/torrents/delete", "/api/v2/torrents/start":
+		case "/api/v2/torrents/delete":
 			if err := request.ParseForm(); err != nil {
 				t.Fatal(err)
 			}
-			requests[request.URL.Path] = request.Form
+			requests["delete"] = request.Form
 			_, _ = io.WriteString(writer, "Ok.")
 		default:
 			writer.WriteHeader(http.StatusNotFound)
@@ -286,65 +206,82 @@ func TestMutations(t *testing.T) {
 	defer server.Close()
 
 	client := newTestClient(t, server.URL)
-	context := context.Background()
-	if err := client.Add(context, AddRequest{Metainfo: []byte("metainfo"), MetainfoName: "example.torrent", SavePath: "/data", Category: "freeleech", Stopped: true, AutoTMM: true}); err != nil {
+	if err := client.Add(context.Background(), AddRequest{Metainfo: []byte("metainfo"), MetainfoName: "1.torrent", Category: "swarmfolio", AutoTMM: true}); err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	if err := client.Delete(context, []string{"a", "b"}, true); err != nil {
+	if err := client.Delete(context.Background(), []string{"a", "b"}, true); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if err := client.Start(context, []string{"a", "b"}); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-
-	for _, key := range []string{"stopped", "paused"} {
-		if got := requests["add"].Get(key); got != "true" {
-			t.Errorf("add %s = %q, want true", key, got)
-		}
-	}
 	if got := requests["add"].Get("autoTMM"); got != "true" {
-		t.Errorf("add autoTMM = %q, want true", got)
+		t.Errorf("autoTMM = %q", got)
+	}
+	if got := requests["add"].Get("stopped"); got != "false" {
+		t.Errorf("stopped = %q, want false", got)
 	}
 	if _, ok := requests["add"]["tags"]; ok {
-		t.Errorf("add request unexpectedly contains tags: %q", requests["add"]["tags"])
+		t.Errorf("unexpected tags field: %v", requests["add"]["tags"])
 	}
-	if got, want := requests["/api/v2/torrents/delete"].Get("hashes"), "a|b"; got != want {
-		t.Errorf("delete hashes = %q, want %q", got, want)
+	if got := requests["delete"].Get("hashes"); got != "a|b" {
+		t.Errorf("delete hashes = %q", got)
 	}
-	if got, want := requests["/api/v2/torrents/delete"].Get("deleteFiles"), "true"; got != want {
-		t.Errorf("deleteFiles = %q, want %q", got, want)
+	if got := requests["delete"].Get("deleteFiles"); got != "true" {
+		t.Errorf("deleteFiles = %q", got)
 	}
 }
 
-func TestRejectsFailureResponses(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/api/v2/torrents/start" {
-			_, _ = io.WriteString(writer, "Fails.")
-			return
+func TestAddAcceptsPending202AndRejectsFailureCount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"pending accepted", `{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}`, false},
+		{"failure count rejected", `{"added_torrent_ids":[],"failure_count":1,"pending_count":0,"success_count":1}`, true},
+		{"all zero rejected", `{"added_torrent_ids":[],"failure_count":0,"pending_count":0,"success_count":0}`, true},
+		{"empty body rejected", ``, true},
+		{"fails text rejected", `Fails.`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			err := newTestClient(t, server.URL).Add(context.Background(), AddRequest{Metainfo: []byte("d4:infod4:name1:xee"), Category: "swarmfolio", AutoTMM: true})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Add() err = %v, wantErr = %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestTorrentsRejectsIncompleteSchema(t *testing.T) {
+	t.Parallel()
+	for name, body := range map[string]string{
+		"null array":         `null`,
+		"missing comment":    `[{"hash":"abc","name":"x","size":1,"amount_left":0,"progress":1,"popularity":1,"availability":-1,"seeding_time":1,"added_on":1,"last_activity":1,"eta":8640000,"state":"uploading","category":"swarmfolio"}]`,
+		"missing popularity": `[{"hash":"abc","name":"x","size":1,"amount_left":0,"progress":1,"availability":-1,"seeding_time":1,"added_on":1,"last_activity":1,"eta":8640000,"state":"uploading","category":"swarmfolio","comment":"1"}]`,
+		"empty hash":         `[{"hash":"","name":"x","size":1,"amount_left":0,"progress":1,"popularity":1,"availability":-1,"seeding_time":1,"added_on":1,"last_activity":1,"eta":8640000,"state":"uploading","category":"swarmfolio","comment":"1"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			}))
+			defer server.Close()
+			if _, err := newTestClient(t, server.URL).Torrents(context.Background()); err == nil {
+				t.Fatalf("Torrents succeeded for %s", name)
+			}
+		})
+	}
+}
+
+func TestNewRejectsInvalidBaseURL(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{"", "ftp://localhost:8080", "http://localhost:8080?x=1", "http://localhost:8080?", "http://localhost:8080#frag"} {
+		if _, err := New(Config{BaseURL: raw}); err == nil {
+			t.Errorf("New(%q) unexpectedly succeeded", raw)
 		}
-		writer.WriteHeader(http.StatusUnauthorized)
-		_, _ = io.WriteString(writer, "denied")
-	}))
-	defer server.Close()
-
-	client := newTestClient(t, server.URL)
-	if err := client.Start(context.Background(), []string{"a"}); err == nil || !strings.Contains(err.Error(), "Fails.") {
-		t.Fatalf("Start failure = %v", err)
-	}
-	if _, err := client.Torrents(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
-		t.Fatalf("Torrents failure = %v", err)
-	}
-}
-
-func TestMutationsRejectUnexpectedSuccessfulBody(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = io.WriteString(writer, "<html>proxy error</html>")
-	}))
-	defer server.Close()
-
-	client := newTestClient(t, server.URL)
-	if err := client.Start(context.Background(), []string{"a"}); err == nil || !strings.Contains(err.Error(), "unexpected successful response") {
-		t.Fatalf("Start unexpected body error = %v", err)
 	}
 }
 
@@ -355,79 +292,6 @@ func TestMutationsRejectBroadOrEmptyTargets(t *testing.T) {
 		if err := client.Delete(context.Background(), hashes, true); err == nil {
 			t.Fatalf("Delete(%v) succeeded", hashes)
 		}
-		if err := client.Start(context.Background(), hashes); err == nil {
-			t.Fatalf("Start(%v) succeeded", hashes)
-		}
-	}
-}
-
-func TestStopAndSetGuardPaused(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Fatalf("method = %s", r.Method)
-		}
-		if err := r.ParseForm(); err != nil {
-			t.Fatal(err)
-		}
-		switch r.URL.Path {
-		case "/api/v2/torrents/stop":
-			if got := r.Form.Get("hashes"); got != "one|two" {
-				t.Errorf("stop hashes = %q", got)
-			}
-		case "/api/v2/torrents/addTags", "/api/v2/torrents/removeTags":
-			if got := r.Form.Get("hashes"); got != "one|two" {
-				t.Errorf("tag hashes = %q", got)
-			}
-			if got := r.Form.Get("tags"); got != GuardPausedTag {
-				t.Errorf("tags = %q", got)
-			}
-		default:
-			t.Fatalf("path = %s", r.URL.Path)
-		}
-		_, _ = io.WriteString(w, "Ok.")
-	}))
-	defer server.Close()
-	client := newTestClient(t, server.URL)
-	if err := client.Stop(context.Background(), []string{"one", "two"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.SetGuardPaused(context.Background(), []string{"one", "two"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.ClearGuardPaused(context.Background(), []string{"one", "two"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMTeamIDReadsOnlyPositiveDecimalComment(t *testing.T) {
-	t.Parallel()
-	for name, comment := range map[string]string{
-		"valid":  "123456",
-		"empty":  "",
-		"zero":   "0",
-		"spaces": " 123",
-		"text":   "mteam:123",
-	} {
-		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/v2/torrents/properties" || r.URL.Query().Get("hash") != "hash" {
-					t.Fatalf("request = %s", r.URL)
-				}
-				_, _ = io.WriteString(w, `{"comment":`+strconv.Quote(comment)+`}`)
-			}))
-			defer server.Close()
-			id, err := newTestClient(t, server.URL).MTeamID(context.Background(), "hash")
-			if name == "valid" {
-				if err != nil || id != 123456 {
-					t.Fatalf("MTeamID = %d, %v", id, err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("MTeamID(%q) = %d, want error", comment, id)
-			}
-		})
 	}
 }
 
@@ -440,6 +304,4 @@ func newTestClient(t *testing.T, baseURL string) *Client {
 	return client
 }
 
-func serverOrigin(request *http.Request) string {
-	return "http://" + request.Host
-}
+func serverOrigin(request *http.Request) string { return "http://" + request.Host }

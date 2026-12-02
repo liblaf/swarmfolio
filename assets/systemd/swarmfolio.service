@@ -1,26 +1,15 @@
 [Unit]
-Description=Optimize the M-Team freeleech torrent portfolio
+Description=Run Swarmfolio M-Team freeleech pass
 Documentation=https://github.com/liblaf/swarmfolio
 Wants=network-online.target
-Requires=swarmfolio-guard.service
-After=network-online.target swarmfolio-guard.service
-# Retry indefinitely: a transient qBittorrent or M-Team failure must not leave
-# the optimizer stopped until the next hourly timer activation. Retries back off
-# from one minute to thirty so a persistent failure does not hammer M-Team.
-StartLimitIntervalSec=0
+After=network-online.target
 
 [Service]
 Type=oneshot
 ExecSearchPath=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=swarmfolio run --apply
-# Each qBittorrent wait may last qbittorrent.poll_timeout (default ten minutes).
-TimeoutStartSec=90m
-Restart=on-failure
-RestartSec=60s
-RestartSteps=5
-RestartMaxDelaySec=30m
+TimeoutStartSec=5m
 
-# The optimizer only needs its configuration and HTTP access to M-Team and qBittorrent.
 LockPersonality=true
 MemoryDenyWriteExecute=true
 NoNewPrivileges=true

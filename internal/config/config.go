@@ -1,10 +1,10 @@
+// Package config loads and validates Swarmfolio's TOML configuration.
 package config
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"os"
@@ -17,82 +17,18 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const Version = 1
-
-const Example = `# Swarmfolio is stateless. qBittorrent is its only persistent state.
+const Example = `# Swarmfolio is stateless. qBittorrent and M-Team are its only sources of truth.
 # Optional settings use the documented defaults; see README for overrides.
 
 [mteam]
 api-key = ""
 `
 
-type fileConfig struct {
-	Version     *int            `toml:"version"`
-	Portfolio   filePortfolio   `toml:"portfolio"`
-	MTeam       fileMTeam       `toml:"mteam"`
-	QBittorrent fileQBittorrent `toml:"qbittorrent"`
-	Policy      filePolicy      `toml:"policy"`
-	HTTP        fileHTTP        `toml:"http"`
-}
-
-type filePortfolio struct {
-	Budget           string  `toml:"budget"`
-	MinimumFree      *string `toml:"minimum_free"`
-	MinimumFreeKebab *string `toml:"minimum-free"`
-	DiskPath         string  `toml:"disk_path"`
-}
-
-type fileMTeam struct {
-	BaseURL     *string `toml:"base_url"`
-	APIKey      *string `toml:"api_key"`
-	APIKeyKebab *string `toml:"api-key"`
-	Mode        *string `toml:"mode"`
-	PageSize    *int    `toml:"page_size"`
-	Pages       *int    `toml:"pages"`
-	Timezone    *string `toml:"timezone"`
-}
-
-type fileQBittorrent struct {
-	BaseURL     *string `toml:"base_url"`
-	APIKey      *string `toml:"api_key"`
-	APIKeyKebab *string `toml:"api-key"`
-	Category    *string `toml:"category"`
-	PollTimeout *string `toml:"poll_timeout"`
-}
-
-type filePolicy struct {
-	CandidateMaxAge                *string  `toml:"candidate_max_age"`
-	PlanningHorizon                *string  `toml:"planning_horizon"`
-	MinimumFreeleechRemaining      *string  `toml:"minimum_freeleech_remaining"`
-	MinimumLeechers                *int     `toml:"minimum_leechers"`
-	MinimumOpportunityRatio        *float64 `toml:"minimum_opportunity_ratio"`
-	MinimumResidency               *string  `toml:"minimum_residency"`
-	MinimumIdle                    *string  `toml:"minimum_idle"`
-	ActiveUploadRate               *string  `toml:"active_upload_rate"`
-	MaxAdditions                   *int     `toml:"max_additions"`
-	MaxRemovals                    *int     `toml:"max_removals"`
-	MaxIncompleteDownloads         *int     `toml:"max_incomplete_downloads"`
-	ReplacementMargin              *float64 `toml:"replacement_margin"`
-	DownloadCompletionSafetyFactor *float64 `toml:"download_completion_safety_factor"`
-}
-
-type fileHTTP struct {
-	Timeout *string `toml:"timeout"`
-}
-
 type Settings struct {
 	Path        string
-	Portfolio   Portfolio
 	MTeam       MTeam
 	QBittorrent QBittorrent
-	Policy      Policy
-	HTTPTimeout time.Duration
-}
-
-type Portfolio struct {
-	BudgetBytes      int64
-	MinimumFreeBytes int64
-	DiskPath         string
+	Strategy    Strategy
 }
 
 type MTeam struct {
@@ -100,40 +36,95 @@ type MTeam struct {
 	APIKey   string
 	Mode     string
 	PageSize int
-	Pages    int
 	Location *time.Location
+	Timeout  time.Duration
 }
 
 type QBittorrent struct {
-	BaseURL     string
-	APIKey      string
-	Category    string
-	PollTimeout time.Duration
+	BaseURL  string
+	APIKey   string
+	Category string
+	Timeout  time.Duration
 }
 
-type Policy struct {
-	CandidateMaxAge           time.Duration
-	PlanningHorizon           time.Duration
-	MinimumFreeleechRemaining time.Duration
-	MinimumLeechers           int
-	MinimumOpportunityRatio   float64
-	MinimumResidency          time.Duration
-	MinimumIdle               time.Duration
-	ActiveUploadRate          int64
-	MaxAdditions              int
-	MaxRemovals               int
-	// MaxIncompleteDownloads caps unfinished managed torrents; zero means no cap.
-	MaxIncompleteDownloads int
-	ReplacementMargin      float64
-	// DownloadCompletionSafetyFactor reduces observed download capacity when
-	// deciding whether a timed freeleech offer can complete before it expires.
-	DownloadCompletionSafetyFactor float64
+type Strategy struct {
+	MinFreeBytes    int64
+	FreeleechBuffer time.Duration
+	Cleanup         Cleanup
+	Reclaim         Reclaim
+	Add             Add
+}
+
+type Cleanup struct {
+	GracePeriod time.Duration
+	MaxIdle     time.Duration
+}
+
+type Reclaim struct {
+	MinSeedingTime time.Duration
+}
+
+type Add struct {
+	MinSizeBytes          int64
+	MaxSizeBytes          int64
+	MinLeechersPerSeeder  float64
+	EstimatedDownloadRate int64 // Bytes per second.
+	MaxAdditions          int
+	MaxDownloading        int
+}
+
+type fileConfig struct {
+	MTeam       fileMTeam       `toml:"mteam"`
+	QBittorrent fileQBittorrent `toml:"qbittorrent"`
+	Strategy    fileStrategy    `toml:"strategy"`
+}
+
+type fileMTeam struct {
+	APIKey   *string `toml:"api-key"`
+	BaseURL  *string `toml:"base-url"`
+	Mode     *string `toml:"mode"`
+	PageSize *int    `toml:"page-size"`
+	Timezone *string `toml:"timezone"`
+	Timeout  *string `toml:"timeout"`
+}
+
+type fileQBittorrent struct {
+	BaseURL  *string `toml:"base-url"`
+	APIKey   *string `toml:"api-key"`
+	Category *string `toml:"category"`
+	Timeout  *string `toml:"timeout"`
+}
+
+type fileStrategy struct {
+	MinFree         *string     `toml:"min-free"`
+	FreeleechBuffer *string     `toml:"freeleech-buffer"`
+	Cleanup         fileCleanup `toml:"cleanup"`
+	Reclaim         fileReclaim `toml:"reclaim"`
+	Add             fileAdd     `toml:"add"`
+}
+
+type fileCleanup struct {
+	GracePeriod *string `toml:"grace-period"`
+	MaxIdle     *string `toml:"max-idle"`
+}
+
+type fileReclaim struct {
+	MinSeedingTime *string `toml:"min-seeding-time"`
+}
+
+type fileAdd struct {
+	MinSize               *string  `toml:"min-size"`
+	MaxSize               *string  `toml:"max-size"`
+	MinLeechersPerSeeder  *float64 `toml:"min-leechers-per-seeder"`
+	EstimatedDownloadRate *string  `toml:"estimated-download-rate"`
+	MaxAdditions          *int     `toml:"max-additions"`
+	MaxDownloading        *int     `toml:"max-downloading"`
 }
 
 func DefaultPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve XDG config directory: %w", err)
+		return "", fmt.Errorf("resolve config directory: %w", err)
 	}
 	return filepath.Join(dir, "swarmfolio", "config.toml"), nil
 }
@@ -146,22 +137,7 @@ func Load(path string) (Settings, error) {
 			return Settings{}, err
 		}
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return Settings{}, fmt.Errorf("read config %q: %w", path, err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return Settings{}, fmt.Errorf("inspect config %q: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return Settings{}, fmt.Errorf("config %q must be a regular file", path)
-	}
-	if err := checkConfigPermissions(file, info); err != nil {
-		return Settings{}, err
-	}
-	data, err := io.ReadAll(file)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return Settings{}, fmt.Errorf("read config %q: %w", path, err)
 	}
@@ -175,116 +151,96 @@ func Load(path string) (Settings, error) {
 
 func Parse(data []byte) (Settings, error) {
 	var raw fileConfig
-	decoder := toml.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		return Settings{}, err
-	}
-	if raw.Version != nil && *raw.Version != Version {
-		return Settings{}, fmt.Errorf("version must be %d, got %d", Version, *raw.Version)
-	}
-	mteamAPIKey, err := compatibilityAlias("mteam.api_key", raw.MTeam.APIKey, "mteam.api-key", raw.MTeam.APIKeyKebab)
-	if err != nil {
-		return Settings{}, err
-	}
-	qbittorrentAPIKey, err := compatibilityAlias("qbittorrent.api_key", raw.QBittorrent.APIKey, "qbittorrent.api-key", raw.QBittorrent.APIKeyKebab)
-	if err != nil {
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
 		return Settings{}, err
 	}
 
-	budget, err := optionalBytes("portfolio.budget", raw.Portfolio.Budget)
+	mteamTimeout, err := ParseDuration(strDefault(raw.MTeam.Timeout, "30s"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("mteam.timeout: %w", err)
 	}
-	minimumFree, err := compatibilityAlias("portfolio.minimum_free", raw.Portfolio.MinimumFree, "portfolio.minimum-free", raw.Portfolio.MinimumFreeKebab)
+	qbTimeout, err := ParseDuration(strDefault(raw.QBittorrent.Timeout, "30s"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("qbittorrent.timeout: %w", err)
 	}
-	if raw.Portfolio.MinimumFree == nil && raw.Portfolio.MinimumFreeKebab == nil {
-		minimumFree = "1 TiB"
-	}
-	minimumFreeBytes, err := optionalBytes("portfolio.minimum_free", minimumFree)
+	minFreeBytes, err := ParseBytes(strDefault(raw.Strategy.MinFree, "1 TiB"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.min-free: %w", err)
 	}
-	if minimumFreeBytes == 0 {
-		return Settings{}, errors.New("portfolio.minimum_free must be positive")
-	}
-	candidateMaxAge, err := positiveDuration("policy.candidate_max_age", defaultString(raw.Policy.CandidateMaxAge, "72h"))
+	freeBuffer, err := ParseDuration(strDefault(raw.Strategy.FreeleechBuffer, "1h"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.freeleech-buffer: %w", err)
 	}
-	planningHorizon, err := positiveDuration("policy.planning_horizon", defaultString(raw.Policy.PlanningHorizon, "24h"))
+	gracePeriod, err := ParseDuration(strDefault(raw.Strategy.Cleanup.GracePeriod, "5m"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.cleanup.grace-period: %w", err)
 	}
-	freeRemaining, err := nonnegativeDuration("policy.minimum_freeleech_remaining", defaultString(raw.Policy.MinimumFreeleechRemaining, "2h"))
+	maxIdle, err := ParseDuration(strDefault(raw.Strategy.Cleanup.MaxIdle, "7d"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.cleanup.max-idle: %w", err)
 	}
-	residency, err := nonnegativeDuration("policy.minimum_residency", defaultString(raw.Policy.MinimumResidency, "24h"))
+	minSeedingTime, err := ParseDuration(strDefault(raw.Strategy.Reclaim.MinSeedingTime, "7d"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.reclaim.min-seeding-time: %w", err)
 	}
-	idle, err := nonnegativeDuration("policy.minimum_idle", defaultString(raw.Policy.MinimumIdle, "6h"))
+	minSizeBytes, err := ParseBytes(strDefault(raw.Strategy.Add.MinSize, "1 GiB"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.add.min-size: %w", err)
 	}
-	uploadRate, err := ParseBytes(defaultString(raw.Policy.ActiveUploadRate, "64 KiB"))
+	maxSizeBytes, err := ParseBytes(strDefault(raw.Strategy.Add.MaxSize, "128 GiB"))
 	if err != nil {
-		return Settings{}, fmt.Errorf("policy.active_upload_rate: %w", err)
+		return Settings{}, fmt.Errorf("strategy.add.max-size: %w", err)
 	}
-	timeout, err := positiveDuration("http.timeout", defaultString(raw.HTTP.Timeout, "30s"))
+	estRate, err := ParseRate(strDefault(raw.Strategy.Add.EstimatedDownloadRate, "100 Mbps"))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, fmt.Errorf("strategy.add.estimated-download-rate: %w", err)
 	}
-	pollTimeout, err := positiveDuration("qbittorrent.poll_timeout", defaultString(raw.QBittorrent.PollTimeout, "10m"))
-	if err != nil {
-		return Settings{}, err
+
+	zone := strDefault(raw.MTeam.Timezone, "Asia/Shanghai")
+	if zone == "" || strings.TrimSpace(zone) != zone {
+		return Settings{}, errors.New("mteam.timezone must be nonempty and trimmed")
 	}
-	if raw.Policy.MaxIncompleteDownloads != nil && *raw.Policy.MaxIncompleteDownloads < 1 {
-		return Settings{}, errors.New("policy.max_incomplete_downloads must be positive when set")
-	}
-	zone := defaultString(raw.MTeam.Timezone, "Asia/Shanghai")
-	if zone == "" {
-		return Settings{}, errors.New("mteam.timezone is required when set")
-	}
-	location, err := time.LoadLocation(zone)
+	loc, err := time.LoadLocation(zone)
 	if err != nil {
 		return Settings{}, fmt.Errorf("mteam.timezone: %w", err)
 	}
 
-	category := "swarmfolio"
-	if raw.QBittorrent.Category != nil {
-		category = *raw.QBittorrent.Category
-	}
 	settings := Settings{
-		Portfolio: Portfolio{
-			BudgetBytes: budget, MinimumFreeBytes: minimumFreeBytes,
-			DiskPath: raw.Portfolio.DiskPath,
-		},
 		MTeam: MTeam{
-			BaseURL: strings.TrimRight(defaultString(raw.MTeam.BaseURL, "https://api.m-team.cc"), "/"), APIKey: mteamAPIKey,
-			Mode: defaultString(raw.MTeam.Mode, "normal"), PageSize: defaultInt(raw.MTeam.PageSize, 100), Pages: defaultInt(raw.MTeam.Pages, 1),
-			Location: location,
+			BaseURL:  strings.TrimRight(strDefault(raw.MTeam.BaseURL, "https://api.m-team.cc"), "/"),
+			APIKey:   strDefault(raw.MTeam.APIKey, ""),
+			Mode:     strDefault(raw.MTeam.Mode, "all"),
+			PageSize: intDefault(raw.MTeam.PageSize, 200),
+			Location: loc,
+			Timeout:  mteamTimeout,
 		},
 		QBittorrent: QBittorrent{
-			BaseURL:     strings.TrimRight(defaultString(raw.QBittorrent.BaseURL, "http://localhost:8080"), "/"),
-			APIKey:      qbittorrentAPIKey,
-			Category:    category,
-			PollTimeout: pollTimeout,
+			BaseURL:  strings.TrimRight(strDefault(raw.QBittorrent.BaseURL, "http://localhost:8080"), "/"),
+			APIKey:   strDefault(raw.QBittorrent.APIKey, ""),
+			Category: strDefault(raw.QBittorrent.Category, "swarmfolio"),
+			Timeout:  qbTimeout,
 		},
-		Policy: Policy{
-			CandidateMaxAge: candidateMaxAge, PlanningHorizon: planningHorizon, MinimumFreeleechRemaining: freeRemaining,
-			MinimumLeechers:         defaultInt(raw.Policy.MinimumLeechers, 1),
-			MinimumOpportunityRatio: defaultFloat64(raw.Policy.MinimumOpportunityRatio, 0.1),
-			MinimumResidency:        residency, MinimumIdle: idle, ActiveUploadRate: uploadRate,
-			MaxAdditions: defaultInt(raw.Policy.MaxAdditions, 2), MaxRemovals: defaultInt(raw.Policy.MaxRemovals, 4),
-			MaxIncompleteDownloads:         defaultInt(raw.Policy.MaxIncompleteDownloads, 0),
-			ReplacementMargin:              defaultFloat64(raw.Policy.ReplacementMargin, 1.25),
-			DownloadCompletionSafetyFactor: defaultFloat64(raw.Policy.DownloadCompletionSafetyFactor, 2),
+		Strategy: Strategy{
+			MinFreeBytes:    minFreeBytes,
+			FreeleechBuffer: freeBuffer,
+			Cleanup: Cleanup{
+				GracePeriod: gracePeriod,
+				MaxIdle:     maxIdle,
+			},
+			Reclaim: Reclaim{
+				MinSeedingTime: minSeedingTime,
+			},
+			Add: Add{
+				MinSizeBytes:          minSizeBytes,
+				MaxSizeBytes:          maxSizeBytes,
+				MinLeechersPerSeeder:  floatDefault(raw.Strategy.Add.MinLeechersPerSeeder, 1.0),
+				EstimatedDownloadRate: estRate,
+				MaxAdditions:          intDefault(raw.Strategy.Add.MaxAdditions, 8),
+				MaxDownloading:        intDefault(raw.Strategy.Add.MaxDownloading, 3),
+			},
 		},
-		HTTPTimeout: timeout,
 	}
 	if err := settings.validate(); err != nil {
 		return Settings{}, err
@@ -292,145 +248,159 @@ func Parse(data []byte) (Settings, error) {
 	return settings, nil
 }
 
-func (settings Settings) validate() error {
-	if settings.Portfolio.DiskPath != "" && !filepath.IsAbs(settings.Portfolio.DiskPath) {
-		return errors.New("portfolio.disk_path must be absolute")
-	}
-	if err := validateURL("mteam.base_url", settings.MTeam.BaseURL); err != nil {
+func (s Settings) validate() error {
+	if err := validateURL("mteam.base-url", s.MTeam.BaseURL); err != nil {
 		return err
 	}
-	if settings.MTeam.APIKey == "" {
-		return errors.New("mteam.api_key is required")
+	if s.MTeam.APIKey == "" || strings.TrimSpace(s.MTeam.APIKey) != s.MTeam.APIKey {
+		return errors.New("mteam.api-key must be nonempty and trimmed")
 	}
-	if settings.MTeam.Mode == "" {
-		return errors.New("mteam.mode is required")
+	if s.MTeam.Mode == "" || strings.TrimSpace(s.MTeam.Mode) != s.MTeam.Mode {
+		return errors.New("mteam.mode must be nonempty and trimmed")
 	}
-	if settings.MTeam.PageSize < 1 || settings.MTeam.PageSize > 200 {
-		return errors.New("mteam.page_size must be between 1 and 200")
+	if s.MTeam.PageSize < 1 || s.MTeam.PageSize > 200 {
+		return errors.New("mteam.page-size must be between 1 and 200")
 	}
-	if settings.MTeam.Pages < 1 {
-		return errors.New("mteam.pages must be positive")
+	if s.MTeam.Timeout <= 0 {
+		return errors.New("mteam.timeout must be positive")
 	}
-	if err := validateURL("qbittorrent.base_url", settings.QBittorrent.BaseURL); err != nil {
+	if err := validateURL("qbittorrent.base-url", s.QBittorrent.BaseURL); err != nil {
 		return err
 	}
-	if settings.QBittorrent.Category == "" || strings.TrimSpace(settings.QBittorrent.Category) != settings.QBittorrent.Category ||
-		strings.ContainsAny(settings.QBittorrent.Category, "\r\n\x00") {
-		return errors.New("qbittorrent.category must be nonempty, trimmed, and contain no line breaks")
+	if s.QBittorrent.APIKey != "" && strings.TrimSpace(s.QBittorrent.APIKey) != s.QBittorrent.APIKey {
+		return errors.New("qbittorrent.api-key must be trimmed")
 	}
-	if settings.Policy.MinimumLeechers < 0 || settings.Policy.MinimumOpportunityRatio < 0 ||
-		math.IsNaN(settings.Policy.MinimumOpportunityRatio) || math.IsInf(settings.Policy.MinimumOpportunityRatio, 0) {
-		return errors.New("policy candidate thresholds cannot be negative")
+	if s.QBittorrent.Category == "" || strings.TrimSpace(s.QBittorrent.Category) != s.QBittorrent.Category {
+		return errors.New("qbittorrent.category must be nonempty and trimmed")
 	}
-	if settings.Policy.MaxAdditions < 1 || settings.Policy.MaxRemovals < 1 {
-		return errors.New("policy action limits must be positive")
+	if s.QBittorrent.Timeout <= 0 {
+		return errors.New("qbittorrent.timeout must be positive")
 	}
-	if settings.Policy.ReplacementMargin < 1 || math.IsNaN(settings.Policy.ReplacementMargin) || math.IsInf(settings.Policy.ReplacementMargin, 0) {
-		return errors.New("policy.replacement_margin must be finite and at least 1")
+	if s.Strategy.MinFreeBytes <= 0 {
+		return errors.New("strategy.min-free must be positive")
 	}
-	if settings.Policy.DownloadCompletionSafetyFactor < 1 || math.IsNaN(settings.Policy.DownloadCompletionSafetyFactor) || math.IsInf(settings.Policy.DownloadCompletionSafetyFactor, 0) {
-		return errors.New("policy.download_completion_safety_factor must be finite and at least 1")
+	if s.Strategy.FreeleechBuffer < 0 {
+		return errors.New("strategy.freeleech-buffer must be non-negative")
+	}
+	if s.Strategy.Cleanup.GracePeriod < 0 {
+		return errors.New("strategy.cleanup.grace-period must be non-negative")
+	}
+	if s.Strategy.Cleanup.MaxIdle <= 0 {
+		return errors.New("strategy.cleanup.max-idle must be positive")
+	}
+	if s.Strategy.Reclaim.MinSeedingTime < 0 {
+		return errors.New("strategy.reclaim.min-seeding-time must be non-negative")
+	}
+	if s.Strategy.Add.MinSizeBytes <= 0 || s.Strategy.Add.MaxSizeBytes < s.Strategy.Add.MinSizeBytes {
+		return errors.New("strategy.add size bounds must satisfy 0 < min-size <= max-size")
+	}
+	if math.IsNaN(s.Strategy.Add.MinLeechersPerSeeder) || math.IsInf(s.Strategy.Add.MinLeechersPerSeeder, 0) || s.Strategy.Add.MinLeechersPerSeeder < 0 {
+		return errors.New("strategy.add.min-leechers-per-seeder must be finite and non-negative")
+	}
+	if s.Strategy.Add.EstimatedDownloadRate <= 0 {
+		return errors.New("strategy.add.estimated-download-rate must be positive")
+	}
+	if s.Strategy.Add.MaxAdditions < 1 {
+		return errors.New("strategy.add.max-additions must be positive")
+	}
+	if s.Strategy.Add.MaxDownloading < 1 {
+		return errors.New("strategy.add.max-downloading must be positive")
 	}
 	return nil
 }
 
-func compatibilityAlias(firstName string, first *string, secondName string, second *string) (string, error) {
-	if first != nil && second != nil {
-		return "", fmt.Errorf("%s and %s are mutually exclusive", firstName, secondName)
-	}
-	if first != nil {
-		return *first, nil
-	}
-	if second != nil {
-		return *second, nil
-	}
-	return "", nil
-}
+var (
+	bytesPattern = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(b|kb|mb|gb|tb|kib|mib|gib|tib)$`)
+	ratePattern  = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(bps|kbps|mbps|gbps|b/s|kb/s|mb/s|gb/s|kib/s|mib/s|gib/s)$`)
+	daysPattern  = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)d$`)
 
-func validateURL(name, value string) error {
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("%s must be an absolute HTTP(S) URL without query or fragment", name)
-	}
-	return nil
-}
-
-var bytesPattern = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(b|kb|mb|gb|tb|kib|mib|gib|tib)$`)
-
-func ParseBytes(value string) (int64, error) {
-	match := bytesPattern.FindStringSubmatch(strings.TrimSpace(value))
-	if match == nil {
-		return 0, fmt.Errorf("invalid byte size %q", value)
-	}
-	number, err := strconv.ParseFloat(match[1], 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid byte size %q: %w", value, err)
-	}
-	multipliers := map[string]float64{
+	byteMultipliers = map[string]float64{
 		"b": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
 		"kib": 1 << 10, "mib": 1 << 20, "gib": 1 << 30, "tib": 1 << 40,
 	}
-	bytes := number * multipliers[strings.ToLower(match[2])]
-	// MaxInt64 rounds up to 2^63 as a float64, so equality also overflows.
+	rateMultipliers = map[string]float64{
+		"bps": 1.0 / 8, "kbps": 1e3 / 8, "mbps": 1e6 / 8, "gbps": 1e9 / 8,
+		"b/s": 1, "kb/s": 1e3, "mb/s": 1e6, "gb/s": 1e9,
+		"kib/s": 1 << 10, "mib/s": 1 << 20, "gib/s": 1 << 30,
+	}
+)
+
+// ParseBytes parses byte sizes such as "1 GiB", "128 GiB", or "1 TB".
+func ParseBytes(value string) (int64, error) {
+	m := bytesPattern.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
+		return 0, fmt.Errorf("invalid byte size %q", value)
+	}
+	n, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid byte size %q: %w", value, err)
+	}
+	bytes := n * byteMultipliers[strings.ToLower(m[2])]
 	if math.IsInf(bytes, 0) || bytes >= math.MaxInt64 {
 		return 0, fmt.Errorf("byte size %q overflows int64", value)
 	}
 	return int64(math.Round(bytes)), nil
 }
 
-func optionalBytes(name, value string) (int64, error) {
-	if strings.TrimSpace(value) == "" {
-		return 0, nil
+// ParseRate parses transfer rates such as "100 Mbps" or "12.5 MB/s" into bytes/sec.
+func ParseRate(value string) (int64, error) {
+	m := ratePattern.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
+		return 0, fmt.Errorf("invalid transfer rate %q", value)
 	}
-	parsed, err := ParseBytes(value)
+	n, err := strconv.ParseFloat(m[1], 64)
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w", name, err)
+		return 0, fmt.Errorf("invalid transfer rate %q: %w", value, err)
 	}
-	if parsed <= 0 {
-		return 0, fmt.Errorf("%s must be positive when set", name)
+	bps := n * rateMultipliers[strings.ToLower(m[2])]
+	if math.IsInf(bps, 0) || bps >= math.MaxInt64 {
+		return 0, fmt.Errorf("transfer rate %q overflows int64", value)
 	}
-	return parsed, nil
+	return int64(math.Round(bps)), nil
 }
 
-func positiveDuration(name, value string) (time.Duration, error) {
-	duration, err := time.ParseDuration(value)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", name, err)
+// ParseDuration parses Go durations plus day shorthand like "7d".
+func ParseDuration(value string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(value)
+	if m := daysPattern.FindStringSubmatch(trimmed); m != nil {
+		days, err := strconv.ParseFloat(m[1], 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid duration %q: %w", value, err)
+		}
+		ns := days * float64(24*time.Hour)
+		if math.IsInf(ns, 0) || ns >= math.MaxInt64 {
+			return 0, fmt.Errorf("duration %q overflows int64", value)
+		}
+		return time.Duration(math.Round(ns)), nil
 	}
-	if duration <= 0 {
-		return 0, fmt.Errorf("%s must be positive", name)
-	}
-	return duration, nil
+	return time.ParseDuration(trimmed)
 }
 
-func nonnegativeDuration(name, value string) (time.Duration, error) {
-	duration, err := time.ParseDuration(value)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", name, err)
+func validateURL(name, value string) error {
+	u, err := url.Parse(value)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("%s must be an absolute HTTP(S) URL without query or fragment", name)
 	}
-	if duration < 0 {
-		return 0, fmt.Errorf("%s cannot be negative", name)
-	}
-	return duration, nil
+	return nil
 }
 
-func defaultString(value *string, fallback string) string {
-	if value == nil {
+func strDefault(v *string, fallback string) string {
+	if v == nil {
 		return fallback
 	}
-	return *value
+	return *v
 }
 
-func defaultInt(value *int, fallback int) int {
-	if value == nil {
+func intDefault(v *int, fallback int) int {
+	if v == nil {
 		return fallback
 	}
-	return *value
+	return *v
 }
 
-func defaultFloat64(value *float64, fallback float64) float64 {
-	if value == nil {
+func floatDefault(v *float64, fallback float64) float64 {
+	if v == nil {
 		return fallback
 	}
-	return *value
+	return *v
 }

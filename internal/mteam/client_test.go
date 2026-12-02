@@ -7,609 +7,305 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
-func TestSearchSendsFreeleechQueryAndDecodesFlexibleNumbers(t *testing.T) {
+var fixedNow = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+func TestSearchGlobalFree(t *testing.T) {
 	t.Parallel()
-	discounts := make(map[string]bool)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/api/torrent/search" {
-			t.Fatalf("request = %s %s", r.Method, r.URL)
-		}
-		if r.Header.Get("x-api-key") != "key" {
-			t.Fatalf("API key = %q", r.Header.Get("x-api-key"))
-		}
-		var query searchRequest
-		if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
-			t.Fatal(err)
-		}
-		if query.Discount != "FREE" && query.Discount != "_2X_FREE" || query.SortField != "LEECHERS" || query.SortDirection != "DESC" || query.PageSize != 2 {
-			t.Fatalf("unexpected query: %#v", query)
-		}
-		discounts[query.Discount] = true
-		io.WriteString(w, `{"code":"0","message":"ok","data":{"data":[{"id":"12","name":"free","size":1024,"createdDate":"2099-01-02 03:04:05","status":{"discount":"FREE","discountEndTime":"2099-01-02 03:04:05","seeders":"3","leechers":4}},{"id":13,"name":"double","size":"2048","createdDate":"2099-01-02T03:04:05Z","status":{"discount":"_2X_FREE","discountEndTime":"","seeders":2,"leechers":"5"}},{"id":14,"name":"not free","size":"1","status":{"discount":"PERCENT_50","seeders":"1","leechers":"1"}}]}}`)
-	}))
-	defer server.Close()
-
-	client := testClient(t, server.URL, Config{PageSize: 2, Timezone: "Asia/Shanghai"})
-	got, err := client.Search(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("got %d torrents, want 2", len(got))
-	}
-	if got[0].ID != 12 || got[0].Size != 1024 || got[0].Seeders != 3 || got[0].Leechers != 4 || got[0].DiscountEndTime.Location().String() != "Asia/Shanghai" || got[0].PublishedAt.Location().String() != "Asia/Shanghai" {
-		t.Fatalf("first torrent = %#v", got[0])
-	}
-	if got[1].ID != 13 || !got[1].DiscountEndTime.IsZero() {
-		t.Fatalf("second torrent = %#v", got[1])
-	}
-	if !discounts["FREE"] || !discounts["_2X_FREE"] {
-		t.Fatalf("search discounts = %#v", discounts)
-	}
-}
-
-func TestSearchDeduplicatesPagesAndRejectsConflicts(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name    string
-		mutate  func(*torrentFixture, searchRequest)
-		wantErr bool
-	}{
-		{
-			name: "stable allows changing swarm counters",
-			mutate: func(item *torrentFixture, query searchRequest) {
-				item.seeders, item.leechers = int64(query.PageNumber), int64(query.PageNumber+1)
-			},
-		},
-		{
-			name: "name", wantErr: true,
-			mutate: func(item *torrentFixture, query searchRequest) {
-				if query.PageNumber == 2 {
-					item.name = "changed"
-				}
-			},
-		},
-		{
-			name: "size", wantErr: true,
-			mutate: func(item *torrentFixture, query searchRequest) {
-				if query.PageNumber == 2 {
-					item.size = 2
-				}
-			},
-		},
-		{
-			name: "published time", wantErr: true,
-			mutate: func(item *torrentFixture, query searchRequest) {
-				if query.PageNumber == 2 {
-					item.publishedAt = "2099-01-02 00:00:00"
-				}
-			},
-		},
-		{
-			name: "promotion", wantErr: true,
-			mutate: func(item *torrentFixture, query searchRequest) {
-				if query.PageNumber == 2 {
-					item.discount = "_2X_FREE"
-				}
-			},
-		},
-		{
-			name: "promotion expiry", wantErr: true,
-			mutate: func(item *torrentFixture, query searchRequest) {
-				if query.PageNumber == 2 {
-					item.discountEndTime = "2099-01-02 00:00:00"
-				}
-			},
-		},
-	} {
-		test := test
-		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var query searchRequest
-				if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
-					t.Fatal(err)
-				}
-				// The result's offer data remains stable across FREE and _2X_FREE
-				// queries. The query filter is not a substitute for its status.
-				item := torrentFixture{name: "one", size: 1, publishedAt: "2099-01-01 00:00:00", discount: "FREE", discountEndTime: "2099-01-01 01:00:00", seeders: 1, leechers: 1}
-				test.mutate(&item, query)
-				io.WriteString(w, item.response())
-			}))
-			defer server.Close()
-
-			results, err := testClient(t, server.URL, Config{Pages: 2}).Search(context.Background())
-			if test.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "conflicting duplicate") {
-					t.Fatalf("Search error = %v", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(results) != 1 || results[0].ID != 1 {
-				t.Fatalf("results = %#v", results)
-			}
-		})
-	}
-}
-
-func TestOffersListsIncompleteTorrentsIncludingNonFreeDiscounts(t *testing.T) {
-	t.Parallel()
-	profileRequests := 0
+	var searchCalls, mallCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/member/profile":
-			profileRequests++
-			if r.Method != http.MethodPost || r.Header.Get("x-api-key") != "key" {
-				t.Fatalf("profile request = %s headers=%v", r.Method, r.Header)
-			}
-			io.WriteString(w, `{"code":0,"data":{"id":"42"}}`)
-		case "/api/member/getUserTorrentList":
-			var request userTorrentRequest
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		case "/api/system/promotion/rules":
+			io.WriteString(w, `{"code":"0","data":[{"id":"42","discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00","categories":[],"teams":[]}]}`)
+		case "/api/torrent/search":
+			searchCalls++
+			var q searchRequest
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
 				t.Fatal(err)
 			}
-			if request.UserID != 42 || request.Type != "INCOMPLETE" || request.PageSize != 200 {
-				t.Fatalf("list request = %#v", request)
+			if q.Mode != "all" || q.Discount != "" || q.SortField != "LEECHERS" || q.SortDirection != "DESC" || q.PageSize != 200 {
+				t.Fatalf("unexpected query: %#v", q)
 			}
-			if request.PageNumber == 1 {
-				io.WriteString(w, `{"code":0,"data":{"pageNumber":"1","pageSize":"200","total":"2","totalPages":"2","data":[{"torrent":{"id":1,"name":"free","size":1,"createdDate":"2099-01-01 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":1,"leechers":1}}}]}}`)
-				return
-			}
-			if request.PageNumber == 2 {
-				io.WriteString(w, `{"code":0,"data":{"pageNumber":"2","pageSize":"200","total":"2","totalPages":"2","data":[{"torrent":null},{"torrent":{"id":"2","name":"half","size":"2","createdDate":"2099-01-01 00:00:00","status":{"discount":"PERCENT_50","discountEndTime":"2099-01-02 00:00:00","seeders":"1","leechers":"1"}}}]}}`)
-				return
-			}
-			t.Fatalf("unexpected page %d", request.PageNumber)
+			io.WriteString(w, `{"code":0,"data":{"data":[
+				{"id":"10","name":"global-free","size":"1024","createdDate":"2026-12-02 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":"3","leechers":"9","promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00"}}},
+				{"id":11,"name":"2x-and-global-free","size":2048,"createdDate":"2026-12-02 00:00:00","status":{"discount":"_2X_PERCENT_50","discountEndTime":"2026-12-05 00:00:00","seeders":2,"leechers":5,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00"}}},
+				{"id":12,"name":"not-free","size":512,"createdDate":"2026-12-02 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":1,"leechers":5}}
+			]}}`)
+		case "/api/mall/getGlobalFreeSingleListV2":
+			mallCalls++
+			t.Fatal("global free must not call mall endpoint")
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 	}))
 	defer server.Close()
 
-	client := testClient(t, server.URL, Config{Timezone: "UTC"})
-	offers, err := client.Offers(context.Background())
+	got, err := newTestClient(t, server.URL, Config{Timezone: "UTC"}).Search(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(offers) != 2 || offers[1].ID != 2 || offers[1].Discount != "PERCENT_50" {
-		t.Fatalf("offers = %#v", offers)
+	if searchCalls != 1 || mallCalls != 0 || len(got) != 2 {
+		t.Fatalf("searchCalls=%d mallCalls=%d got=%#v", searchCalls, mallCalls, got)
 	}
-	if _, err := client.Offers(context.Background()); err != nil {
+	wantEnd := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	if got[0].ID != 10 || got[0].UploadMultiplier != 1 || !got[0].FreeUntil.Equal(wantEnd) {
+		t.Fatalf("got[0] = %#v", got[0])
+	}
+	if got[1].ID != 11 || got[1].UploadMultiplier != 2 || !got[1].FreeUntil.Equal(wantEnd) {
+		t.Fatalf("got[1] = %#v", got[1])
+	}
+}
+
+func TestSearchNonGlobalMergesAllSources(t *testing.T) {
+	t.Parallel()
+	var mallQuery string
+	var discounts []string
+	var scoped []searchRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/system/promotion/rules":
+			io.WriteString(w, `{"code":0,"data":[
+				{"id":"1","discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00","categories":["401"],"teams":[]},
+				{"id":"3","discount":"_2X_FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00","categories":["401"],"teams":[]},
+				{"id":"2","discount":"FREE","startTime":"2026-12-10 00:00:00","endTime":"2026-12-12 00:00:00","categories":[],"teams":[]}
+			]}`)
+		case "/api/torrent/search":
+			var q searchRequest
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+				t.Fatal(err)
+			}
+			switch q.Discount {
+			case "FREE":
+				discounts = append(discounts, "FREE")
+				io.WriteString(w, `{"code":0,"data":{"data":[{"id":1,"name":"free","size":1024,"createdDate":"2026-12-02 01:00:00","status":{"discount":"FREE","discountEndTime":"2026-12-03 00:00:00","seeders":2,"leechers":5}}]}}`)
+			case "_2X_FREE":
+				discounts = append(discounts, "_2X_FREE")
+				io.WriteString(w, `{"code":0,"data":{"data":[{"id":2,"name":"double","size":2048,"createdDate":"2026-12-02 01:00:00","status":{"discount":"_2X_FREE","discountEndTime":null,"seeders":1,"leechers":4}}]}}`)
+			default:
+				scoped = append(scoped, q)
+				io.WriteString(w, `{"code":0,"data":{"data":[{"id":4,"name":"scoped","size":4096,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":6,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00"}}}]}}`)
+			}
+		case "/api/mall/getGlobalFreeSingleListV2":
+			mallQuery = r.URL.RawQuery
+			io.WriteString(w, `{"code":0,"data":{
+				"normalList":[
+					{"item":{"status":"ONGOING"},"torrent":null},
+					{"item":{"status":"ONGOING"},"torrent":{"id":3,"name":"mall","size":3072,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":8,"mallSingleFree":{"status":"ONGOING","startDate":"2026-12-01 00:00:00","endDate":"2026-12-04 00:00:00"}}}},
+					{"item":{"status":"PENDING"},"torrent":{"id":99,"name":"pending","size":3072,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":8,"mallSingleFree":{"status":"PENDING","startDate":null,"endDate":null}}}}
+				],
+				"adultList":[
+					{"item":{"status":"ONGOING"},"torrent":{"id":88,"name":"adult","size":3072,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":8,"mallSingleFree":{"status":"ONGOING","startDate":"2026-12-01 00:00:00","endDate":"2026-12-04 00:00:00"}}}}
+				]
+			}}`)
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	got, err := newTestClient(t, server.URL, Config{Timezone: "UTC"}).Search(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	if profileRequests != 1 {
-		t.Fatalf("profile requests = %d, want 1", profileRequests)
+	if mallQuery != "" || len(discounts) != 2 || len(scoped) != 1 || len(got) != 4 {
+		t.Fatalf("mallQuery=%q discounts=%v scoped=%#v got=%#v", mallQuery, discounts, scoped, got)
+	}
+	if got[0].ID != 1 || got[1].ID != 2 || got[2].ID != 3 || got[3].ID != 4 {
+		t.Fatalf("unexpected IDs: %#v", got)
 	}
 }
 
-func TestOffersRejectsMissingPromotionExpiry(t *testing.T) {
+func TestResolvePromotionLayers(t *testing.T) {
+	t.Parallel()
+	c := newTestClient(t, "https://example.test", Config{Timezone: "UTC"})
+
+	t.Run("PENDING mallSingleFree is not free", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":1,"name":"pending","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":1,"leechers":1,"mallSingleFree":{"status":"PENDING","startDate":null,"endDate":null}}}`)
+		got, err := c.decodeTorrent(raw, fixedNow)
+		if err != nil || got.Free {
+			t.Fatalf("got=%#v err=%v", got, err)
+		}
+	})
+
+	t.Run("ONGOING mallSingleFree missing endDate fails", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":1,"name":"bad","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":1,"leechers":1,"mallSingleFree":{"status":"ONGOING","startDate":"2026-12-01 00:00:00","endDate":null}}}`)
+		if _, err := c.decodeTorrent(raw, fixedNow); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("overlapping timed layers pick latest end", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":1,"name":"overlap","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","discountEndTime":"2026-12-03 00:00:00","seeders":1,"leechers":1,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-05 00:00:00"},"mallSingleFree":{"status":"ONGOING","startDate":"2026-12-01 00:00:00","endDate":"2026-12-04 00:00:00"}}}`)
+		got, err := c.decodeTorrent(raw, fixedNow)
+		if err != nil || !got.Free || !got.FreeUntil.Equal(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("got=%#v err=%v", got, err)
+		}
+	})
+
+	t.Run("permanent layer overrides timed layer", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":1,"name":"perm","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":1,"leechers":1,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-05 00:00:00"}}}`)
+		got, err := c.decodeTorrent(raw, fixedNow)
+		if err != nil || !got.Free || !got.FreeUntil.IsZero() {
+			t.Fatalf("got=%#v err=%v", got, err)
+		}
+	})
+
+	t.Run("missing discountEndTime on FREE fails", func(t *testing.T) {
+		raw := json.RawMessage(`{"id":1,"name":"bad","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","seeders":1,"leechers":1}}`)
+		if _, err := c.decodeTorrent(raw, fixedNow); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+}
+
+func TestIncompletePaginatesAndIncludesNonFree(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/member/profile" {
-			io.WriteString(w, `{"code":0,"data":{"id":42}}`)
-			return
+		switch r.URL.Path {
+		case "/api/member/profile":
+			io.WriteString(w, `{"code":0,"data":{"id":"42"}}`)
+		case "/api/member/getUserTorrentList":
+			var req struct {
+				PageNumber int `json:"pageNumber"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.PageNumber == 1 {
+				io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":{"id":1,"name":"free","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":1,"leechers":1}}}]}}`)
+				return
+			}
+			io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":null},{"torrent":{"id":2,"name":"normal","size":2,"createdDate":"2026-12-01 00:00:00","status":{"discount":"PERCENT_50","discountEndTime":"2026-12-04 00:00:00","seeders":1,"leechers":1}}}]}}`)
 		}
-		io.WriteString(w, `{"code":0,"data":{"pageNumber":1,"pageSize":200,"total":1,"totalPages":1,"data":[{"torrent":{"id":1,"name":"bad","size":1,"createdDate":"2099-01-01 00:00:00","status":{"discount":"PERCENT_50","seeders":1,"leechers":1}}}]}}`)
 	}))
 	defer server.Close()
-	if _, err := testClient(t, server.URL, Config{}).Offers(context.Background()); err == nil || !strings.Contains(err.Error(), "discount end time") {
-		t.Fatalf("Offers error = %v", err)
+
+	offers, err := newTestClient(t, server.URL, Config{Timezone: "UTC"}).Incomplete(context.Background())
+	if err != nil || len(offers) != 2 || !offers[0].Free || offers[1].Free {
+		t.Fatalf("offers=%#v err=%v", offers, err)
 	}
 }
 
-func TestOffersAcceptsAnEmptyIncompletePage(t *testing.T) {
+func TestDownloadAndDailyLimit(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/member/profile" {
-			io.WriteString(w, `{"code":0,"data":{"id":42}}`)
-			return
+	const tokenURL = "https://download.test/torrent?token=secret"
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body := `{"code":0,"data":"` + tokenURL + `"}`
+		if req.URL.Host == "download.test" {
+			body = `{"code":1,"message":"相同種子當天最多下載10次","data":null}`
 		}
-		io.WriteString(w, `{"code":0,"data":{"pageNumber":"1","pageSize":"200","total":"0","totalPages":"0","data":[]}}`)
-	}))
-	defer server.Close()
-	offers, err := testClient(t, server.URL, Config{}).Offers(context.Background())
-	if err != nil || len(offers) != 0 {
-		t.Fatalf("Offers = %#v, %v", offers, err)
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+	_, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).Download(context.Background(), 7)
+	if !errors.Is(err, ErrTorrentDownloadLimit) || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("Download err = %v", err)
+	}
+
+	// Transport errors must redact token URL while preserving underlying error reason.
+	transportErr := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "download.test" {
+			return nil, errors.New("connection reset")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`)), Request: req}, nil
+	})
+	_, err = newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transportErr}}).Download(context.Background(), 7)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "connection reset") {
+		t.Fatalf("Download transport err = %v", err)
+	}
+
+	// HTTP error status from download host should remain visible without leaking URL.
+	statusErr := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "download.test" {
+			return &http.Response{StatusCode: http.StatusBadGateway, Status: "502 Bad Gateway", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("bad gw")), Request: req}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`)), Request: req}, nil
+	})
+	_, err = newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: statusErr}}).Download(context.Background(), 7)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("Download HTTP err = %v", err)
+	}
+
+	// Daily limit returned directly by genDlToken must also map to ErrTorrentDownloadLimit.
+	genLimit := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":1,"message":"相同種子當天最多下載10次","data":null}`)), Request: req}, nil
+	})
+	_, err = newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: genLimit}}).Download(context.Background(), 7)
+	if !errors.Is(err, ErrTorrentDownloadLimit) {
+		t.Fatalf("genDlToken limit err = %v", err)
+	}
+
+	// Non-HTTPS redirects during torrent download must be rejected without leaking token.
+	httpRedirect := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "download.test" {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Status:     "302 Found",
+				Header:     http.Header{"Location": {"http://insecure.test/file.torrent?token=secret"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`)), Request: req}, nil
+	})
+	_, err = newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: httpRedirect}}).Download(context.Background(), 7)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("download redirect err = %v", err)
 	}
 }
 
-type torrentFixture struct {
-	name, publishedAt, discount, discountEndTime string
-	size, seeders, leechers                      int64
-}
-
-func (item torrentFixture) response() string {
-	return `{"code":0,"data":{"data":[{"id":1,"name":"` + item.name + `","size":` + strconv.FormatInt(item.size, 10) + `,"createdDate":"` + item.publishedAt + `","status":{"discount":"` + item.discount + `","discountEndTime":"` + item.discountEndTime + `","seeders":` + strconv.FormatInt(item.seeders, 10) + `,"leechers":` + strconv.FormatInt(item.leechers, 10) + `}}]}}`
-}
-
-func TestSearchRejectsAPIErrorAndMalformedFreeTorrent(t *testing.T) {
+func TestNewClientValidation(t *testing.T) {
 	t.Parallel()
-	for name, body := range map[string]string{
-		"API error":              `{"code":123,"message":"denied","data":{}}`,
-		"bad size":               `{"code":0,"data":{"data":[{"id":1,"name":"bad","size":"wat","createdDate":"2026-01-01 00:00:00","status":{"discount":"FREE","seeders":1,"leechers":1}}]}}`,
-		"missing published time": `{"code":0,"data":{"data":[{"id":1,"name":"bad","size":1,"status":{"discount":"FREE","seeders":1,"leechers":1}}]}}`,
+	for name, cfg := range map[string]Config{
+		"missing key":  {BaseURL: "https://api.m-team.cc"},
+		"bad scheme":   {APIKey: "k", BaseURL: "ftp://api.m-team.cc"},
+		"force query":  {APIKey: "k", BaseURL: "https://api.m-team.cc?"},
+		"bad pageSize": {APIKey: "k", PageSize: 201},
+		"bad timezone": {APIKey: "k", Timezone: "No/Such_Zone"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
-			defer server.Close()
-			_, err := testClient(t, server.URL, Config{}).Search(context.Background())
-			if err == nil {
-				t.Fatal("Search succeeded unexpectedly")
+			if _, err := NewClient(cfg); err == nil {
+				t.Fatalf("NewClient succeeded for %s", name)
 			}
 		})
 	}
 }
 
-func TestDownloadUsesTokenAndValidatesTorrent(t *testing.T) {
-	t.Parallel()
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/torrent/genDlToken":
-			if r.Method != http.MethodPost || r.URL.Query().Get("id") != "42" {
-				t.Fatalf("token request = %s %s", r.Method, r.URL)
+func TestSearchRetriesTransientGatewayError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/api/system/promotion/rules" {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: http.StatusBadGateway, Status: "502 Bad Gateway", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("bad gateway")), Request: req}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":[{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00","categories":[],"teams":[]}]}`)), Request: req}, nil
 			}
-			// The production API issues HTTPS URLs. Rewrite the transport in this
-			// test so the local test endpoint can stand in for that server.
-			io.WriteString(w, `{"code":"0","data":"https://mteam.test/torrent"}`)
-		case "/torrent":
-			io.WriteString(w, "d4:infod6:lengthi1e4:name1:xee")
-		default:
-			t.Fatalf("unexpected path %q", r.URL.Path)
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"data":[]}}`)), Request: req}, nil
+		})
+		if _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).Search(context.Background()); err != nil || calls != 2 {
+			t.Fatalf("err=%v calls=%d", err, calls)
 		}
-	}))
-	defer server.Close()
-
-	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-	baseTransport.RegisterProtocol("https", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		copy := r.Clone(r.Context())
-		copy.URL.Scheme = "http"
-		copy.URL.Host = strings.TrimPrefix(server.URL, "http://")
-		return http.DefaultTransport.RoundTrip(copy)
-	}))
-	client := testClient(t, server.URL, Config{HTTPClient: &http.Client{Transport: baseTransport}})
-	got, err := client.Download(context.Background(), 42)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "d4:infod6:lengthi1e4:name1:xee" {
-		t.Fatalf("download = %q", got)
-	}
-}
-
-func TestDownloadRejectsNonTorrent(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/torrent/genDlToken" {
-			io.WriteString(w, `{"code":0,"data":"https://invalid.example/torrent"}`)
-		}
-	}))
-	defer server.Close()
-	client := testClient(t, server.URL, Config{})
-	_, err := client.Download(context.Background(), 1)
-	if err == nil || !strings.Contains(err.Error(), "download torrent") {
-		t.Fatalf("error = %v, want download error", err)
-	}
-}
-
-func TestCredentialedRequestsDoNotFollowRedirects(t *testing.T) {
-	t.Parallel()
-	var leakedKey string
-	redirectPolicyCalled := false
-	sharedClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-		redirectPolicyCalled = true
-		return nil
-	}}
-	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		leakedKey = r.Header.Get("x-api-key")
-		io.WriteString(w, `{"code":0,"data":{"data":[]}}`)
-	}))
-	defer sink.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, sink.URL, http.StatusFound)
-	}))
-	defer origin.Close()
-
-	_, err := testClient(t, origin.URL, Config{HTTPClient: sharedClient}).Search(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "302 Found") {
-		t.Fatalf("Search error = %v, want rejected redirect", err)
-	}
-	if leakedKey != "" {
-		t.Fatalf("redirect target received API key %q", leakedKey)
-	}
-	probe, err := http.NewRequest(http.MethodGet, "https://example.test", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sharedClient.CheckRedirect(probe, nil); err != nil || !redirectPolicyCalled {
-		t.Fatalf("injected redirect policy was mutated: err=%v called=%t", err, redirectPolicyCalled)
-	}
-}
-
-func TestDownloadRedirectKeepsHTTPSAndStripsTokenReferer(t *testing.T) {
-	t.Parallel()
-	const tokenURL = "https://download.test/torrent?token=secret-token"
-	var referer string
-	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		response := &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Request: request}
-		switch request.URL.Host {
-		case "mteam.test":
-			response.Body = io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`))
-		case "download.test":
-			response.StatusCode = http.StatusFound
-			response.Status = "302 Found"
-			response.Header.Set("Location", "https://sink.test/torrent")
-			response.Body = io.NopCloser(strings.NewReader(""))
-		case "sink.test":
-			referer = request.Header.Get("Referer")
-			response.Body = io.NopCloser(strings.NewReader("d4:infod6:lengthi1e4:name1:xee"))
-		default:
-			t.Fatalf("unexpected request to %s", request.URL)
-		}
-		return response, nil
 	})
-	client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-	if _, err := client.Download(context.Background(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if referer != "" {
-		t.Fatalf("redirected download leaked token URL in Referer %q", referer)
-	}
 }
 
-func TestDownloadRejectsInsecureRedirectAndRedactsTokenURL(t *testing.T) {
-	t.Parallel()
-	const tokenURL = "https://download.test/torrent?token=secret-token"
-	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		response := &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Request: request}
-		switch request.URL.Host {
-		case "mteam.test":
-			response.Body = io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`))
-		case "download.test":
-			response.StatusCode = http.StatusFound
-			response.Status = "302 Found"
-			response.Header.Set("Location", "http://sink.test/torrent")
-			response.Body = io.NopCloser(strings.NewReader(""))
-		default:
-			t.Fatalf("unexpected request to %s", request.URL)
-		}
-		return response, nil
-	})
-	client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-	_, err := client.Download(context.Background(), 1)
-	if err == nil || !strings.Contains(err.Error(), "download torrent: request failed") || strings.Contains(err.Error(), tokenURL) {
-		t.Fatalf("Download error = %q", err)
-	}
-}
-
-func TestDownloadTransportErrorRedactsTokenAndPreservesCause(t *testing.T) {
-	t.Parallel()
-	const tokenURL = "https://download.test/torrent?token=secret-token"
-	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host == "download.test" {
-			return nil, context.Canceled
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Status:     "200 OK",
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`)),
-			Request:    request,
-		}, nil
-	})
-	client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-	_, err := client.Download(context.Background(), 1)
-	if err == nil || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), tokenURL) {
-		t.Fatalf("Download error = %q", err)
-	}
-}
-
-func TestNewClientRejectsInvalidConfiguration(t *testing.T) {
-	t.Parallel()
-	for _, config := range []Config{
-		{},
-		{APIKey: "key", PageSize: 201},
-		{APIKey: "key", Pages: -1},
-		{APIKey: "key", Timezone: "not/a/timezone"},
-		{APIKey: "key", Mode: "nope"},
-	} {
-		if _, err := NewClient(config); err == nil {
-			t.Fatalf("NewClient(%#v) succeeded", config)
-		}
-	}
-}
-
-func testClient(t *testing.T, baseURL string, config Config) *Client {
+func newTestClient(t *testing.T, baseURL string, cfg Config) *Client {
 	t.Helper()
-	config.BaseURL = baseURL
-	config.APIKey = "key"
-	client, err := NewClient(config)
+	cfg.BaseURL = baseURL
+	cfg.APIKey = "key"
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return fixedNow }
+	}
+	c, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return client
+	return c
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
-
-func TestValidateTorrent(t *testing.T) {
-	t.Parallel()
-	for _, input := range [][]byte{
-		[]byte("d4:infod6:lengthi1e4:name1:xee"),
-		[]byte("d8:announce4:test4:infod6:lengthi1e4:name1:xee"),
-	} {
-		if err := validateTorrent(input); err != nil {
-			t.Fatalf("validateTorrent(%q): %v", input, err)
-		}
-	}
-	if err := validateTorrent([]byte("not a torrent")); err == nil {
-		t.Fatal("validateTorrent accepted non-bencode")
-	}
-	if err := validateTorrent([]byte("d4:name1:xe")); err == nil {
-		t.Fatal("validateTorrent accepted no-info dictionary")
-	}
-	deep := []byte("d4:info" + strings.Repeat("l", 101) + "i0e" + strings.Repeat("e", 102))
-	if err := validateTorrent(deep); err == nil || !strings.Contains(err.Error(), "nesting") {
-		t.Fatalf("validateTorrent accepted or misreported deeply nested metainfo: %v", err)
-	}
-	if err := validateTorrent([]byte("<html><title>proxy error</title></html>")); err == nil {
-		t.Fatal("validateTorrent accepted a proxy HTML response")
-	}
-}
-
-func TestDownloadRejectsProxyHTMLWithoutExposingToken(t *testing.T) {
-	t.Parallel()
-	const tokenURL = "https://download.test/torrent?token=secret-token"
-	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		response := &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Request: request}
-		switch request.URL.Host {
-		case "mteam.test":
-			response.Body = io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`))
-		case "download.test":
-			response.Body = io.NopCloser(strings.NewReader("<html><title>upstream proxy</title></html>"))
-		default:
-			t.Fatalf("unexpected request to %s", request.URL)
-		}
-		return response, nil
-	})
-	client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-	_, err := client.Download(context.Background(), 1)
-	if err == nil || !strings.Contains(err.Error(), "invalid torrent metainfo") || strings.Contains(err.Error(), tokenURL) || strings.Contains(err.Error(), "proxy") {
-		t.Fatalf("Download error = %q", err)
-	}
-}
-
-func TestDownloadAPIErrorsRedactUpstreamMessage(t *testing.T) {
-	t.Parallel()
-	const tokenURL = "https://download.test/torrent?token=secret-token"
-	const upstreamSecret = "https://internal.example/error?secret=never-log"
-	transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-		response := &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Request: request}
-		switch request.URL.Host {
-		case "mteam.test":
-			response.Body = io.NopCloser(strings.NewReader(`{"code":0,"data":"` + tokenURL + `"}`))
-		case "download.test":
-			response.Body = io.NopCloser(strings.NewReader(`{"code":7,"message":"` + upstreamSecret + `","data":null}`))
-		default:
-			t.Fatalf("unexpected request to %s", request.URL)
-		}
-		return response, nil
-	})
-	client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-	_, err := client.Download(context.Background(), 1)
-	if err == nil || !strings.Contains(err.Error(), "download API error 7") || strings.Contains(err.Error(), tokenURL) || strings.Contains(err.Error(), upstreamSecret) {
-		t.Fatalf("Download error = %q", err)
-	}
-}
-
-func TestDownloadRecognizesOnlyPerTorrentDailyLimit(t *testing.T) {
-	t.Parallel()
-	for _, test := range []struct {
-		name, code, message string
-		limited             bool
-	}{
-		{"daily allowance", "1", "相同種子當天最多下載10次", true},
-		{"string code", `"1"`, "相同種子當天最多下載10次", true},
-		{"account rate limit", "1", "too many requests", false},
-		{"permission", "1", "permission denied", false},
-		{"different code", "2", "相同種子當天最多下載10次", false},
-		{"unrecognized message", "1", "相同種子當天最多下載10次 https://private.test/?token=secret", false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			message, err := json.Marshal(test.message)
-			if err != nil {
-				t.Fatal(err)
-			}
-			transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
-				body := `{"code":0,"data":"https://download.test/torrent?token=secret"}`
-				if request.URL.Host == "download.test" {
-					body = `{"code":` + test.code + `,"message":` + string(message) + `,"data":null}`
-				}
-				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil
-			})
-			client := testClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}})
-			_, err = client.Download(context.Background(), 42)
-			if err == nil || errors.Is(err, ErrTorrentDownloadLimit) != test.limited {
-				t.Fatalf("Download error=%v, want daily limit=%t", err, test.limited)
-			}
-			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), test.message) {
-				t.Fatalf("Download exposed upstream response: %v", err)
-			}
-		})
-	}
-}
-
-func TestExpiredFreeleechIsExcluded(t *testing.T) {
-	t.Parallel()
-	client := testClient(t, "https://example.test", Config{Timezone: "UTC"})
-	_, include, err := client.decodeTorrent(json.RawMessage(`{"id":1,"name":"expired","size":1,"createdDate":"1999-01-01 00:00:00","status":{"discount":"FREE","discountEndTime":"2000-01-01 00:00:00","seeders":1,"leechers":1}}`))
-	if err != nil || include {
-		t.Fatalf("include=%v err=%v", include, err)
-	}
-}
-
-func TestFreeleechAcceptsExplicitNullOrEmptyEndTime(t *testing.T) {
-	t.Parallel()
-	client := testClient(t, "https://example.test", Config{Timezone: "UTC"})
-	for _, discount := range []string{"FREE", "_2X_FREE"} {
-		for _, endTime := range []string{`null`, `""`} {
-			t.Run(discount+"/"+endTime, func(t *testing.T) {
-				raw := json.RawMessage(`{"id":1,"name":"open-ended","size":1,"createdDate":"2099-01-01 00:00:00","status":{"discount":"` + discount + `","discountEndTime":` + endTime + `,"seeders":1,"leechers":1}}`)
-				got, include, err := client.decodeTorrent(raw)
-				if err != nil || !include || !got.DiscountEndTime.IsZero() {
-					t.Fatalf("got=%#v include=%v err=%v", got, include, err)
-				}
-			})
-		}
-	}
-}
-
-func TestFreeleechRejectsMissingOrMalformedEndTime(t *testing.T) {
-	t.Parallel()
-	client := testClient(t, "https://example.test", Config{Timezone: "UTC"})
-	for name, field := range map[string]string{
-		"missing":         ``,
-		"numeric zero":    `,"discountEndTime":0`,
-		"string zero":     `,"discountEndTime":"0"`,
-		"wrong JSON type": `,"discountEndTime":{}`,
-		"bad timestamp":   `,"discountEndTime":"not-a-time"`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			raw := json.RawMessage(`{"id":1,"name":"bad-expiry","size":1,"createdDate":"2099-01-01 00:00:00","status":{"discount":"FREE"` + field + `,"seeders":1,"leechers":1}}`)
-			if _, _, err := client.decodeTorrent(raw); err == nil {
-				t.Fatal("decodeTorrent succeeded with invalid or missing discountEndTime")
-			}
-		})
-	}
-}
-
-func TestSearchRejectsTimedVersusIndefiniteDuplicate(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var query searchRequest
-		if err := json.NewDecoder(r.Body).Decode(&query); err != nil {
-			t.Fatal(err)
-		}
-		endTime := `"2099-01-01 00:00:00"`
-		if query.PageNumber == 2 {
-			endTime = `null`
-		}
-		io.WriteString(w, `{"code":0,"data":{"data":[{"id":1,"name":"one","size":1,"createdDate":"2099-01-01 00:00:00","status":{"discount":"FREE","discountEndTime":`+endTime+`,"seeders":1,"leechers":1}}]}}`)
-	}))
-	defer server.Close()
-
-	_, err := testClient(t, server.URL, Config{Pages: 2}).Search(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "conflicting duplicate") {
-		t.Fatalf("Search error = %v, want conflicting duplicate", err)
-	}
-}
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

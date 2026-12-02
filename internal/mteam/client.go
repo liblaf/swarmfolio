@@ -1,4 +1,4 @@
-// Package mteam provides the small M-Team API surface Swarmfolio needs.
+// Package mteam is a minimal, stateless client for the M-Team API.
 package mteam
 
 import (
@@ -8,25 +8,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/liblaf/swarmfolio/internal/metainfo"
 )
 
-const defaultBaseURL = "https://api.m-team.cc"
+const (
+	defaultBaseURL   = "https://api.m-team.cc"
+	maxResponseBytes = 16 << 20
+	offerPageSize    = 200
+)
 
-// ErrTorrentDownloadLimit means M-Team has exhausted this torrent's daily
-// metainfo download allowance. Other torrents may still be downloaded.
+// ErrTorrentDownloadLimit means M-Team rejected a metainfo download because
+// this torrent reached its 10/day allowance.
 var ErrTorrentDownloadLimit = errors.New("daily torrent download limit reached")
 
-// DownloadRefusedError means M-Team's metainfo download endpoint answered with
-// an API error code instead of metainfo. The upstream message is deliberately
-// omitted because it may contain private URLs.
+// DownloadRefusedError means the download endpoint returned a JSON API error
+// instead of metainfo. Upstream text is omitted to avoid leaking private URLs.
 type DownloadRefusedError struct {
 	Code int64
 }
@@ -35,297 +37,405 @@ func (e *DownloadRefusedError) Error() string {
 	return fmt.Sprintf("download API error %d", e.Code)
 }
 
-// Config controls requests to the M-Team API. Timezone is an IANA location
-// name used for M-Team's zone-less discountEndTime values (for example,
-// "Asia/Shanghai").
+// Config configures an M-Team API client.
 type Config struct {
 	BaseURL    string
 	APIKey     string
 	Mode       string
 	PageSize   int
-	Pages      int
 	Timezone   string
 	HTTPClient *http.Client
+	Now        func() time.Time
 }
 
-// Torrent is an M-Team torrent offer. Search returns only download-free offers;
-// Detail returns the current offer even when it is no longer download-free.
+// Torrent is an M-Team torrent with its three-layer promotion resolved at the
+// moment it was observed.
 type Torrent struct {
-	ID              int64
-	Name            string
-	Size            int64
-	PublishedAt     time.Time
-	Seeders         int64
-	Leechers        int64
-	Discount        string
-	DiscountEndTime time.Time // Zero means the offer has no scheduled end time.
+	ID               int64
+	Name             string
+	Size             int64
+	Seeders          int64
+	Leechers         int64
+	Free             bool
+	UploadMultiplier int       // 2 when a 2x upload bonus is active, else 1.
+	FreeUntil        time.Time // Zero means open-ended (permanent) when Free is true.
 }
 
-// Client is an M-Team API client. It holds no state beyond its configuration.
+// Client talks to the M-Team HTTP API.
 type Client struct {
-	baseURL    *url.URL
-	apiKey     string
-	mode       string
-	pageSize   int
-	pages      int
-	location   *time.Location
-	httpClient *http.Client
-	memberMu   sync.Mutex
-	memberID   int64
+	baseURL        *url.URL
+	apiKey         string
+	mode           string
+	pageSize       int
+	location       *time.Location
+	noRedirectHTTP *http.Client
+	downloadHTTP   *http.Client
+	now            func() time.Time
 }
 
-// NewClient validates config and returns a client ready for use.
-func NewClient(config Config) (*Client, error) {
-	if config.APIKey == "" {
+// NewClient validates cfg and returns an M-Team client.
+func NewClient(cfg Config) (*Client, error) {
+	if cfg.APIKey == "" {
 		return nil, errors.New("mteam: API key is required")
 	}
-	base := config.BaseURL
+	base := cfg.BaseURL
 	if base == "" {
 		base = defaultBaseURL
 	}
 	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, fmt.Errorf("mteam: invalid base URL %q", base)
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("mteam: base URL must not contain a query or fragment: %q", base)
-	}
-	pageSize := config.PageSize
+	pageSize := cfg.PageSize
 	if pageSize == 0 {
 		pageSize = 200
 	}
 	if pageSize < 1 || pageSize > 200 {
-		return nil, fmt.Errorf("mteam: page size must be in [1, 200], got %d", pageSize)
+		return nil, fmt.Errorf("mteam: page-size must be in [1, 200], got %d", pageSize)
 	}
-	pages := config.Pages
-	if pages == 0 {
-		pages = 1
-	}
-	if pages < 1 || pages > 1000 {
-		return nil, fmt.Errorf("mteam: pages must be in [1, 1000], got %d", pages)
-	}
-	mode := config.Mode
+	mode := cfg.Mode
 	if mode == "" {
-		mode = "normal"
+		mode = "all"
 	}
-	if !validMode(mode) {
-		return nil, fmt.Errorf("mteam: invalid mode %q", mode)
-	}
-	zone := config.Timezone
+	zone := cfg.Timezone
 	if zone == "" {
 		zone = "Asia/Shanghai"
 	}
-	location, err := time.LoadLocation(zone)
+	loc, err := time.LoadLocation(zone)
 	if err != nil {
 		return nil, fmt.Errorf("mteam: load timezone %q: %w", zone, err)
 	}
-	client := config.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = http.DefaultClient
 	}
-	return &Client{baseURL: u, apiKey: config.APIKey, mode: mode, pageSize: pageSize, pages: pages, location: location, httpClient: client}, nil
+	noRedirect := *hc
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	download := *hc
+	download.Jar = nil
+	prevRedirect := download.CheckRedirect
+	download.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer")
+		if req.URL.Scheme != "https" || req.URL.Host == "" {
+			return errors.New("mteam: download redirect must use HTTPS")
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("mteam: too many redirects")
+		}
+		return nil
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Client{
+		baseURL:        u,
+		apiKey:         cfg.APIKey,
+		mode:           mode,
+		pageSize:       pageSize,
+		location:       loc,
+		noRedirectHTTP: &noRedirect,
+		downloadHTTP:   &download,
+		now:            now,
+	}, nil
 }
 
-// Search returns current download-free results from the configured number of
-// pages. It retries transient search failures, rejects malformed envelopes,
-// and filters expired promotions.
+// Search collects currently free candidates ordered by LEECHERS DESC.
+// During a site-wide free promotion it runs one unfiltered search; otherwise it
+// merges FREE, _2X_FREE, ongoing non-adult mall single-free entries, and any
+// active scoped promotion rules. Every item is confirmed via its own status.
 func (c *Client) Search(ctx context.Context) ([]Torrent, error) {
-	var torrents []Torrent
-	seen := make(map[int64]Torrent)
-	for page := 1; page <= c.pages; page++ {
-		for _, discount := range []string{"FREE", "_2X_FREE"} {
-			body, err := json.Marshal(searchRequest{
-				PageNumber:    page,
-				PageSize:      c.pageSize,
-				Mode:          c.mode,
-				Discount:      discount,
-				SortField:     "LEECHERS",
-				SortDirection: "DESC",
-			})
-			if err != nil {
-				return nil, fmt.Errorf("mteam: marshal search request: %w", err)
-			}
-			payload, err := c.searchPage(ctx, body)
-			if err != nil {
-				return nil, fmt.Errorf("mteam: search page %d discount %s: %w", page, discount, err)
-			}
-			items, err := decodeSearch(payload)
-			if err != nil {
-				return nil, fmt.Errorf("mteam: search page %d discount %s: %w", page, discount, err)
-			}
-			for _, item := range items {
-				torrent, include, err := c.decodeTorrent(item)
-				if err != nil {
-					return nil, fmt.Errorf("mteam: search page %d discount %s: %w", page, discount, err)
-				}
-				if !include {
-					continue
-				}
-				if existing, ok := seen[torrent.ID]; ok {
-					if !sameTorrentIdentity(existing, torrent) {
-						return nil, fmt.Errorf("mteam: conflicting duplicate torrent ID %d", torrent.ID)
-					}
-					continue
-				}
-				seen[torrent.ID] = torrent
-				torrents = append(torrents, torrent)
-			}
+	now := c.now()
+	rules, err := c.activeFreeRules(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []Torrent
+	seen := make(map[int64]bool)
+	collect := func(raw json.RawMessage, source string) error {
+		t, err := c.decodeTorrent(raw, now)
+		if err != nil {
+			return fmt.Errorf("mteam: %s: %w", source, err)
+		}
+		if !t.Free || seen[t.ID] {
+			return nil
+		}
+		seen[t.ID] = true
+		results = append(results, t)
+		return nil
+	}
+
+	globalFree := false
+	var scoped []promoRule
+	seenScope := make(map[string]bool)
+	for _, rule := range rules {
+		if len(rule.categories) == 0 && len(rule.teams) == 0 {
+			globalFree = true
+			break
+		}
+		key := rule.scopeKey()
+		if seenScope[key] {
+			continue
+		}
+		seenScope[key] = true
+		scoped = append(scoped, rule)
+	}
+
+	if globalFree {
+		if err := c.searchQuery(ctx, searchRequest{
+			PageNumber:    1,
+			PageSize:      c.pageSize,
+			Mode:          c.mode,
+			SortField:     "LEECHERS",
+			SortDirection: "DESC",
+		}, "search global free", collect); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+
+	for _, discount := range []string{"FREE", "_2X_FREE"} {
+		if err := c.searchQuery(ctx, searchRequest{
+			PageNumber:    1,
+			PageSize:      c.pageSize,
+			Mode:          c.mode,
+			Discount:      discount,
+			SortField:     "LEECHERS",
+			SortDirection: "DESC",
+		}, "search "+discount, collect); err != nil {
+			return nil, err
 		}
 	}
-	return torrents, nil
+	if err := c.mallSingleFree(ctx, collect); err != nil {
+		return nil, err
+	}
+	for i, rule := range scoped {
+		if err := c.searchQuery(ctx, searchRequest{
+			PageNumber:    1,
+			PageSize:      c.pageSize,
+			Mode:          c.mode,
+			Categories:    rule.categories,
+			Teams:         rule.teams,
+			SortField:     "LEECHERS",
+			SortDirection: "DESC",
+		}, fmt.Sprintf("search promotion rule %d", i+1), collect); err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
 }
 
-// Detail returns the current offer for id. Unlike Search, it deliberately does
-// not filter by discount: callers use it to verify that an already-added
-// torrent is still free before allowing it to download.
-func (c *Client) Detail(ctx context.Context, id int64) (Torrent, error) {
-	if id <= 0 {
-		return Torrent{}, fmt.Errorf("mteam: torrent ID must be positive, got %d", id)
-	}
-	request, err := c.request(ctx, http.MethodGet, "/api/torrent/detail?id="+url.QueryEscape(strconv.FormatInt(id, 10)), nil)
-	if err != nil {
-		return Torrent{}, err
-	}
-	response, err := c.credentialedHTTPClient().Do(request)
-	if err != nil {
-		return Torrent{}, fmt.Errorf("mteam: torrent detail: %w", err)
-	}
-	payload, err := readResponse(response)
-	if err != nil {
-		return Torrent{}, fmt.Errorf("mteam: torrent detail: %w", err)
-	}
-	var raw json.RawMessage
-	if err := decodeEnvelope(payload, &raw); err != nil {
-		return Torrent{}, fmt.Errorf("mteam: torrent detail: %w", err)
-	}
-	torrent, err := c.decodeOffer(raw)
-	if err != nil {
-		return Torrent{}, fmt.Errorf("mteam: torrent detail: %w", err)
-	}
-	if torrent.ID != id {
-		return Torrent{}, fmt.Errorf("mteam: torrent detail returned ID %d for requested ID %d", torrent.ID, id)
-	}
-	return torrent, nil
-}
-
-const (
-	offerPageSize = 200
-	maxOfferPages = 1000
-)
-
-// Offers returns every currently incomplete torrent associated with the API
-// key's account. Its results intentionally include non-free discounts so the
-// caller can stop downloads whose promotion has ended.
-func (c *Client) Offers(ctx context.Context) ([]Torrent, error) {
-	memberID, err := c.currentMemberID(ctx)
+// Incomplete returns all currently incomplete torrents on the M-Team account,
+// including torrents whose free promotion has ended.
+func (c *Client) Incomplete(ctx context.Context) ([]Torrent, error) {
+	now := c.now()
+	memberID, err := c.memberID(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var offers []Torrent
-	seen := make(map[int64]Torrent)
-	pages := 0
+	seen := make(map[int64]bool)
 	for page := 1; ; page++ {
-		if page > maxOfferPages {
-			return nil, fmt.Errorf("mteam: incomplete torrent list exceeds %d pages", maxOfferPages)
-		}
-		body, err := json.Marshal(userTorrentRequest{UserID: memberID, Type: "INCOMPLETE", PageNumber: page, PageSize: offerPageSize})
-		if err != nil {
-			return nil, fmt.Errorf("mteam: marshal incomplete torrent list request: %w", err)
-		}
-		request, err := c.request(ctx, http.MethodPost, "/api/member/getUserTorrentList", bytes.NewReader(body))
+		body, err := json.Marshal(struct {
+			UserID     int64  `json:"userid"`
+			Type       string `json:"type"`
+			PageNumber int    `json:"pageNumber"`
+			PageSize   int    `json:"pageSize"`
+		}{UserID: memberID, Type: "INCOMPLETE", PageNumber: page, PageSize: offerPageSize})
 		if err != nil {
 			return nil, err
 		}
-		request.Header.Set("Content-Type", "application/json")
-		response, err := c.credentialedHTTPClient().Do(request)
+		payload, err := c.postRetry(ctx, "/api/member/getUserTorrentList", body)
 		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
+			return nil, fmt.Errorf("mteam: incomplete page %d: %w", page, err)
 		}
-		payload, err := readResponse(response)
-		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
+		var result struct {
+			TotalPages stringOrNumber `json:"totalPages"`
+			Data       []struct {
+				Torrent json.RawMessage `json:"torrent"`
+			} `json:"data"`
 		}
-		var result userTorrentPage
 		if err := decodeEnvelope(payload, &result); err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
+			return nil, fmt.Errorf("mteam: incomplete page %d: %w", page, err)
 		}
-		pageNumber, err := result.PageNumber.Int64("incomplete torrent list page number")
+		totalPages, err := result.TotalPages.Int64("totalPages")
 		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
-		}
-		pageSize, err := result.PageSize.Int64("incomplete torrent list page size")
-		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
-		}
-		totalPages, err := result.TotalPages.Int64("incomplete torrent list total pages")
-		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
-		}
-		total, err := result.Total.Int64("incomplete torrent list total")
-		if err != nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
-		}
-		if pageNumber != int64(page) || pageSize != int64(offerPageSize) || totalPages > int64(maxOfferPages) {
-			return nil, fmt.Errorf("mteam: invalid incomplete torrent list page metadata on page %d", page)
-		}
-		if totalPages == 0 {
-			if page != 1 || total != 0 || result.Data == nil || len(result.Data) != 0 {
-				return nil, errors.New("mteam: invalid empty incomplete torrent list")
-			}
-			return offers, nil
-		}
-		if totalPages < 1 || total == 0 {
-			return nil, fmt.Errorf("mteam: invalid incomplete torrent list page metadata on page %d", page)
-		}
-		if pages == 0 {
-			pages = int(totalPages)
-		} else if totalPages != int64(pages) {
-			return nil, fmt.Errorf("mteam: incomplete torrent list changed page count from %d to %d", pages, totalPages)
-		}
-		if result.Data == nil {
-			return nil, fmt.Errorf("mteam: incomplete torrent list page %d has null data", page)
+			return nil, fmt.Errorf("mteam: incomplete page %d: %w", page, err)
 		}
 		for _, item := range result.Data {
-			// Deleted torrent-history entries remain in INCOMPLETE temporarily.
-			// They carry an explicit null torrent and have no offer to guard.
-			if bytes.Equal(bytes.TrimSpace(item.Torrent), []byte("null")) {
+			if isNullJSON(item.Torrent) {
 				continue
 			}
-			offer, err := c.decodeOffer(item.Torrent)
+			t, err := c.decodeTorrent(item.Torrent, now)
 			if err != nil {
-				return nil, fmt.Errorf("mteam: incomplete torrent list page %d: %w", page, err)
+				return nil, fmt.Errorf("mteam: incomplete page %d: %w", page, err)
 			}
-			if existing, ok := seen[offer.ID]; ok {
-				if !sameTorrentIdentity(existing, offer) {
-					return nil, fmt.Errorf("mteam: conflicting duplicate torrent ID %d", offer.ID)
-				}
-				continue
+			if !seen[t.ID] {
+				seen[t.ID] = true
+				offers = append(offers, t)
 			}
-			seen[offer.ID] = offer
-			offers = append(offers, offer)
 		}
-		if page == pages {
+		if int64(page) >= totalPages || len(result.Data) == 0 {
 			return offers, nil
 		}
 	}
 }
 
-func (c *Client) currentMemberID(ctx context.Context) (int64, error) {
-	c.memberMu.Lock()
-	defer c.memberMu.Unlock()
-	if c.memberID > 0 {
-		return c.memberID, nil
+// Download fetches the .torrent metainfo bytes for id.
+func (c *Client) Download(ctx context.Context, id int64) ([]byte, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("mteam: torrent ID must be positive, got %d", id)
 	}
-	request, err := c.request(ctx, http.MethodPost, "/api/member/profile", bytes.NewReader([]byte("{}")))
+	req, err := c.newRequest(ctx, http.MethodPost, "/api/torrent/genDlToken?id="+strconv.FormatInt(id, 10), nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := c.credentialedHTTPClient().Do(request)
+	resp, err := c.noRedirectHTTP.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("mteam: member profile: %w", err)
+		return nil, fmt.Errorf("mteam: generate download token: %w", err)
 	}
-	payload, err := readResponse(response)
+	payload, err := readResponse(resp)
+	if err != nil {
+		return nil, fmt.Errorf("mteam: generate download token: %w", err)
+	}
+	if err := checkDownloadAPIError(payload); err != nil {
+		return nil, fmt.Errorf("mteam: generate download token: %w", err)
+	}
+	var token string
+	if err := decodeEnvelope(payload, &token); err != nil {
+		return nil, fmt.Errorf("mteam: generate download token: %w", err)
+	}
+	tokenURL, err := url.Parse(token)
+	if err != nil || tokenURL.Scheme != "https" || tokenURL.Host == "" {
+		return nil, errors.New("mteam: invalid download token URL")
+	}
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("mteam: download torrent: %w", redactURLError(err))
+	}
+	dlResp, err := c.downloadHTTP.Do(dlReq)
+	if err != nil {
+		return nil, fmt.Errorf("mteam: download torrent: %w", redactURLError(err))
+	}
+	data, err := readResponse(dlResp)
+	if err != nil {
+		return nil, fmt.Errorf("mteam: download torrent: %w", redactURLError(err))
+	}
+	if err := checkDownloadAPIError(data); err != nil {
+		return nil, fmt.Errorf("mteam: download torrent: %w", err)
+	}
+	if len(data) < 2 || data[0] != 'd' || data[len(data)-1] != 'e' {
+		return nil, errors.New("mteam: download torrent: response is not valid torrent metainfo")
+	}
+	return data, nil
+}
+
+type promoRule struct {
+	categories []string
+	teams      []string
+}
+
+func (r promoRule) scopeKey() string {
+	cats := slices.Clone(r.categories)
+	teams := slices.Clone(r.teams)
+	slices.Sort(cats)
+	slices.Sort(teams)
+	cats = slices.Compact(cats)
+	teams = slices.Compact(teams)
+	return strings.Join(cats, "\x1f") + "\x00" + strings.Join(teams, "\x1f")
+}
+
+func (c *Client) activeFreeRules(ctx context.Context, now time.Time) ([]promoRule, error) {
+	payload, err := c.postRetry(ctx, "/api/system/promotion/rules", []byte("{}"))
+	if err != nil {
+		return nil, fmt.Errorf("mteam: promotion rules: %w", err)
+	}
+	var rawRules []rawPromoRule
+	if err := decodeEnvelope(payload, &rawRules); err != nil {
+		return nil, fmt.Errorf("mteam: promotion rules: %w", err)
+	}
+	var active []promoRule
+	for _, r := range rawRules {
+		if !isFreeDiscount(r.Discount) {
+			continue
+		}
+		start, err := parseOptionalTime(r.StartTime, c.location)
+		if err != nil {
+			return nil, fmt.Errorf("mteam: promotion rule startTime: %w", err)
+		}
+		end, err := parseOptionalTime(r.EndTime, c.location)
+		if err != nil {
+			return nil, fmt.Errorf("mteam: promotion rule endTime: %w", err)
+		}
+		if !isActiveWindow(now, start, end) {
+			continue
+		}
+		active = append(active, promoRule{
+			categories: stringList(r.Categories),
+			teams:      stringList(r.Teams),
+		})
+	}
+	return active, nil
+}
+
+func (c *Client) searchQuery(ctx context.Context, query searchRequest, source string, collect func(json.RawMessage, string) error) error {
+	body, err := json.Marshal(query)
+	if err != nil {
+		return err
+	}
+	payload, err := c.postRetry(ctx, "/api/torrent/search", body)
+	if err != nil {
+		return fmt.Errorf("mteam: %s: %w", source, err)
+	}
+	var page struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := decodeEnvelope(payload, &page); err != nil {
+		return fmt.Errorf("mteam: %s: %w", source, err)
+	}
+	for _, item := range page.Data {
+		if err := collect(item, source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) mallSingleFree(ctx context.Context, collect func(json.RawMessage, string) error) error {
+	payload, err := c.postRetry(ctx, "/api/mall/getGlobalFreeSingleListV2", []byte("{}"))
+	if err != nil {
+		return fmt.Errorf("mteam: mall single free: %w", err)
+	}
+	var result struct {
+		NormalList []struct {
+			Item struct {
+				Status string `json:"status"`
+			} `json:"item"`
+			Torrent json.RawMessage `json:"torrent"`
+		} `json:"normalList"`
+	}
+	if err := decodeEnvelope(payload, &result); err != nil {
+		return fmt.Errorf("mteam: mall single free: %w", err)
+	}
+	for _, entry := range result.NormalList {
+		if entry.Item.Status != "ONGOING" || isNullJSON(entry.Torrent) {
+			continue
+		}
+		if err := collect(entry.Torrent, "mall single free"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) memberID(ctx context.Context) (int64, error) {
+	payload, err := c.postRetry(ctx, "/api/member/profile", []byte("{}"))
 	if err != nil {
 		return 0, fmt.Errorf("mteam: member profile: %w", err)
 	}
@@ -336,337 +446,74 @@ func (c *Client) currentMemberID(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("mteam: member profile: %w", err)
 	}
 	id, err := profile.ID.Int64("member ID")
-	if err != nil || id == 0 {
-		return 0, fmt.Errorf("mteam: member profile has invalid member ID")
+	if err != nil || id <= 0 {
+		return 0, errors.New("mteam: invalid member ID")
 	}
-	c.memberID = id
 	return id, nil
 }
 
-// sameTorrentIdentity compares fields that identify the offer. Seeder and
-// leecher counts are intentionally excluded because separate paginated search
-// responses may observe the swarm at different moments.
-func sameTorrentIdentity(a, b Torrent) bool {
-	return a.Name == b.Name && a.Size == b.Size &&
-		a.PublishedAt.Equal(b.PublishedAt) && a.Discount == b.Discount &&
-		a.DiscountEndTime.Equal(b.DiscountEndTime)
-}
-
-// Download obtains an ephemeral token for id and returns verified torrent
-// metainfo bytes. The token URL is deliberately not retained by the client.
-func (c *Client) Download(ctx context.Context, id int64) ([]byte, error) {
-	if id <= 0 {
-		return nil, fmt.Errorf("mteam: torrent ID must be positive, got %d", id)
-	}
-	path := "/api/torrent/genDlToken?id=" + url.QueryEscape(strconv.FormatInt(id, 10))
-	request, err := c.request(ctx, http.MethodPost, path, nil)
-	if err != nil {
-		return nil, err
-	}
-	response, err := c.credentialedHTTPClient().Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: generate download token: %w", err)
-	}
-	payload, err := readResponse(response)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: generate download token: %w", err)
-	}
-	var token string
-	if err := decodeEnvelope(payload, &token); err != nil {
-		return nil, fmt.Errorf("mteam: generate download token: %w", err)
-	}
-	tokenURL, err := url.Parse(token)
-	if err != nil || tokenURL.Scheme != "https" || tokenURL.Host == "" {
-		return nil, errors.New("mteam: API returned an invalid download URL")
-	}
-	downloadRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL.String(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: create download request: %w", redactTokenError(err))
-	}
-	downloadResponse, err := c.downloadHTTPClient().Do(downloadRequest)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: download torrent: %w", redactTokenError(err))
-	}
-	metainfo, err := readResponse(downloadResponse)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: download torrent: %w", redactTokenError(err))
-	}
-	if err := downloadAPIError(metainfo); err != nil {
-		return nil, fmt.Errorf("mteam: download torrent: %w", err)
-	}
-	if err := validateTorrent(metainfo); err != nil {
-		return nil, fmt.Errorf("mteam: download torrent: %w", err)
-	}
-	return metainfo, nil
-}
-
-func downloadAPIError(payload []byte) error {
-	var response envelope
-	if json.Unmarshal(payload, &response) != nil {
-		return nil
-	}
-	code, err := parseCode(response.Code)
-	if err != nil || code == 0 {
-		return nil
-	}
-	// Code 1 also covers unrelated errors. Only this observed response proves
-	// the per-torrent daily allowance is exhausted; never suppress other errors.
-	if code == 1 && response.Message == "相同種子當天最多下載10次" {
-		return ErrTorrentDownloadLimit
-	}
-	return &DownloadRefusedError{Code: code}
-}
-
-func (c *Client) credentialedHTTPClient() *http.Client {
-	client := *c.httpClient
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &client
-}
-
-func (c *Client) downloadHTTPClient() *http.Client {
-	client := *c.httpClient
-	checkRedirect := client.CheckRedirect
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		request.Header.Del("Referer")
-		if request.URL.Scheme != "https" || request.URL.Host == "" {
-			return errors.New("mteam: download redirect must use HTTPS")
+func (c *Client) postRetry(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if checkRedirect != nil {
-			return checkRedirect(request, via)
+		req, err := c.newRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
 		}
-		if len(via) >= 10 {
-			return errors.New("mteam: too many download redirects")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.noRedirectHTTP.Do(req)
+		retry := false
+		if err == nil {
+			var payload []byte
+			payload, err = readResponse(resp)
+			if err == nil {
+				return payload, nil
+			}
+			switch resp.StatusCode {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				retry = true
+			}
 		}
-		return nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var netErr net.Error
+		if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+			retry = errors.As(err, &netErr) && netErr.Timeout()
+		}
+		if !retry {
+			return nil, err
+		}
+		if attempt == maxAttempts {
+			return nil, fmt.Errorf("after %d attempts: %w", attempt, err)
+		}
+		timer := time.NewTimer(time.Duration(attempt) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return &client
 }
 
-type tokenError struct {
-	err error
-}
-
-func (e tokenError) Error() string {
-	return "request failed"
-}
-
-func (e tokenError) Unwrap() error {
-	return e.err
-}
-
-func redactTokenError(err error) error {
-	return tokenError{err: err}
-}
-
-type searchRequest struct {
-	PageNumber    int    `json:"pageNumber"`
-	PageSize      int    `json:"pageSize"`
-	Mode          string `json:"mode"`
-	Discount      string `json:"discount"`
-	SortField     string `json:"sortField"`
-	SortDirection string `json:"sortDirection"`
-}
-
-type envelope struct {
-	Code    json.RawMessage `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data"`
-}
-
-type searchData struct {
-	Data json.RawMessage `json:"data"`
-}
-
-type userTorrentRequest struct {
-	UserID     int64  `json:"userid"`
-	Type       string `json:"type"`
-	PageNumber int    `json:"pageNumber"`
-	PageSize   int    `json:"pageSize"`
-}
-
-type userTorrentPage struct {
-	PageNumber stringOrNumber `json:"pageNumber"`
-	PageSize   stringOrNumber `json:"pageSize"`
-	Total      stringOrNumber `json:"total"`
-	TotalPages stringOrNumber `json:"totalPages"`
-	Data       []struct {
-		Torrent json.RawMessage `json:"torrent"`
-	} `json:"data"`
-}
-
-type rawTorrent struct {
-	ID          stringOrNumber `json:"id"`
-	Name        string         `json:"name"`
-	Size        stringOrNumber `json:"size"`
-	CreatedDate string         `json:"createdDate"`
-	Status      struct {
-		Discount        string          `json:"discount"`
-		DiscountEndTime json.RawMessage `json:"discountEndTime"`
-		Seeders         stringOrNumber  `json:"seeders"`
-		Leechers        stringOrNumber  `json:"leechers"`
-	} `json:"status"`
-}
-
-type stringOrNumber string
-
-func (v *stringOrNumber) UnmarshalJSON(data []byte) error {
-	if string(data) == "null" {
-		return errors.New("unexpected null")
-	}
-	var value string
-	if err := json.Unmarshal(data, &value); err == nil {
-		*v = stringOrNumber(value)
-		return nil
-	}
-	var number json.Number
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if err := decoder.Decode(&number); err != nil {
-		return fmt.Errorf("want string or number: %w", err)
-	}
-	*v = stringOrNumber(number.String())
-	return nil
-}
-
-func (v stringOrNumber) Int64(name string) (int64, error) {
-	n, err := strconv.ParseInt(string(v), 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("invalid %s %q", name, string(v))
-	}
-	return n, nil
-}
-
-func (c *Client) request(ctx context.Context, method, endpoint string, body io.Reader) (*http.Request, error) {
-	endpointURL, err := url.Parse(endpoint)
-	if err != nil || endpointURL.IsAbs() {
-		return nil, fmt.Errorf("mteam: invalid endpoint %q", endpoint)
-	}
-	u := *c.baseURL
-	u.Path = strings.TrimRight(c.baseURL.Path, "/") + endpointURL.Path
-	u.RawQuery = endpointURL.RawQuery
-	request, err := http.NewRequestWithContext(ctx, method, u.String(), body)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: create request: %w", err)
-	}
-	request.Header.Set("x-api-key", c.apiKey)
-	return request, nil
-}
-
-func readResponse(response *http.Response) ([]byte, error) {
-	defer response.Body.Close()
-	payload, err := io.ReadAll(io.LimitReader(response.Body, 16<<20+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(payload) > 16<<20 {
-		return nil, errors.New("response exceeds 16 MiB limit")
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected HTTP status %s", response.Status)
-	}
-	return payload, nil
-}
-
-func decodeSearch(payload []byte) ([]json.RawMessage, error) {
-	var data searchData
-	if err := decodeEnvelope(payload, &data); err != nil {
-		return nil, err
-	}
-	if len(data.Data) == 0 || string(data.Data) == "null" {
-		return nil, errors.New("search response has no result data")
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(data.Data, &items); err != nil {
-		return nil, fmt.Errorf("invalid search result list: %w", err)
-	}
-	return items, nil
-}
-
-func decodeEnvelope(payload []byte, data any) error {
-	var response envelope
-	if err := json.Unmarshal(payload, &response); err != nil {
-		return fmt.Errorf("invalid JSON response: %w", err)
-	}
-	code, err := parseCode(response.Code)
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("API error %d: %s", code, response.Message)
-	}
-	if len(response.Data) == 0 || string(response.Data) == "null" {
-		return errors.New("successful response has no data")
-	}
-	if err := json.Unmarshal(response.Data, data); err != nil {
-		return fmt.Errorf("invalid response data: %w", err)
-	}
-	return nil
-}
-
-func parseCode(raw json.RawMessage) (int64, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return 0, errors.New("response has no code")
-	}
-	var text string
-	if json.Unmarshal(raw, &text) != nil {
-		text = string(raw)
-	}
-	code, err := strconv.ParseInt(text, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid response code %q", text)
-	}
-	return code, nil
-}
-
-func (c *Client) decodeTorrent(raw json.RawMessage) (Torrent, bool, error) {
-	var promotion struct {
-		Status struct {
-			Discount string `json:"discount"`
-		} `json:"status"`
-	}
-	if err := json.Unmarshal(raw, &promotion); err != nil {
-		return Torrent{}, false, fmt.Errorf("invalid torrent: %w", err)
-	}
-	if promotion.Status.Discount != "FREE" && promotion.Status.Discount != "_2X_FREE" {
-		return Torrent{}, false, nil
-	}
-	torrent, err := c.decodeOffer(raw)
-	if err != nil {
-		return Torrent{}, false, err
-	}
-	if !torrent.DiscountEndTime.IsZero() && !torrent.DiscountEndTime.After(time.Now()) {
-		return Torrent{}, false, nil
-	}
-	return torrent, true, nil
-}
-
-func (c *Client) decodeOffer(raw json.RawMessage) (Torrent, error) {
+func (c *Client) decodeTorrent(raw json.RawMessage, now time.Time) (Torrent, error) {
 	var item rawTorrent
 	if err := json.Unmarshal(raw, &item); err != nil {
 		return Torrent{}, fmt.Errorf("invalid torrent: %w", err)
 	}
-	id, err := item.ID.Int64("torrent ID")
-	if err != nil {
-		return Torrent{}, err
+	id, err := item.ID.Int64("id")
+	if err != nil || id <= 0 {
+		return Torrent{}, fmt.Errorf("invalid torrent id %q", item.ID)
 	}
-	if id == 0 {
-		return Torrent{}, errors.New("torrent ID must be positive")
-	}
-	size, err := item.Size.Int64("torrent size")
-	if err != nil {
-		return Torrent{}, err
-	}
-	if size == 0 {
-		return Torrent{}, errors.New("torrent size must be positive")
+	size, err := item.Size.Int64("size")
+	if err != nil || size <= 0 {
+		return Torrent{}, fmt.Errorf("invalid torrent size %q", item.Size)
 	}
 	if item.Name == "" {
-		return Torrent{}, errors.New("torrent has an empty name")
-	}
-	publishedAt, err := parseMTeamTime(item.CreatedDate, c.location)
-	if err != nil {
-		return Torrent{}, fmt.Errorf("invalid published time: %w", err)
+		return Torrent{}, errors.New("empty torrent name")
 	}
 	seeders, err := item.Status.Seeders.Int64("seeders")
 	if err != nil {
@@ -676,51 +523,314 @@ func (c *Client) decodeOffer(raw json.RawMessage) (Torrent, error) {
 	if err != nil {
 		return Torrent{}, err
 	}
-	if item.Status.Discount == "" {
-		return Torrent{}, errors.New("torrent has an empty discount")
-	}
-	// Explicit null and empty strings mean no scheduled end. Decoding the raw
-	// field also rejects omitted fields and unexpected JSON types.
-	var endTimeText string
-	if err := json.Unmarshal(item.Status.DiscountEndTime, &endTimeText); err != nil {
-		return Torrent{}, fmt.Errorf("invalid discount end time: %w", err)
-	}
-	endTime := time.Time{}
-	if endTimeText != "" {
-		endTime, err = time.ParseInLocation("2006-01-02 15:04:05", endTimeText, c.location)
-		if err != nil {
-			return Torrent{}, fmt.Errorf("invalid discount end time %q: %w", endTimeText, err)
-		}
-	}
-	return Torrent{ID: id, Name: item.Name, Size: size, PublishedAt: publishedAt, Seeders: seeders, Leechers: leechers, Discount: item.Status.Discount, DiscountEndTime: endTime}, nil
-}
-
-func parseMTeamTime(value string, location *time.Location) (time.Time, error) {
-	if value == "" {
-		return time.Time{}, errors.New("missing timestamp")
-	}
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed, nil
-	}
-	parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, location)
+	free, mult, freeUntil, err := resolvePromotion(item.Status, now, c.location)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("want YYYY-MM-DD HH:MM:SS or RFC3339, got %q", value)
+		return Torrent{}, err
 	}
-	return parsed, nil
+	return Torrent{
+		ID:               id,
+		Name:             item.Name,
+		Size:             size,
+		Seeders:          seeders,
+		Leechers:         leechers,
+		Free:             free,
+		UploadMultiplier: mult,
+		FreeUntil:        freeUntil,
+	}, nil
 }
 
-func validMode(mode string) bool {
-	for _, candidate := range []string{"normal", "adult", "movie", "music", "tvshow", "anime", "waterfall", "rss", "rankings", "all"} {
-		if mode == candidate {
-			return true
+// resolvePromotion merges M-Team's three promotion layers at now:
+//  1. status.discount + status.discountEndTime
+//  2. status.promotionRule (site-wide or scoped rule)
+//  3. status.mallSingleFree (only when status == "ONGOING")
+func resolvePromotion(status rawStatus, now time.Time, loc *time.Location) (free bool, mult int, freeUntil time.Time, err error) {
+	if status.Discount == "" {
+		return false, 0, time.Time{}, errors.New("empty status.discount")
+	}
+	var selfEnd time.Time
+	if len(status.DiscountEndTime) == 0 {
+		if isFreeDiscount(status.Discount) || is2XDiscount(status.Discount) {
+			return false, 0, time.Time{}, errors.New("missing status.discountEndTime")
+		}
+	} else {
+		selfEnd, err = parseOptionalTime(status.DiscountEndTime, loc)
+		if err != nil {
+			return false, 0, time.Time{}, fmt.Errorf("invalid discountEndTime: %w", err)
 		}
 	}
-	return false
+
+	mult = 1
+	permanent := false
+	addFree := func(end time.Time) {
+		free = true
+		if end.IsZero() {
+			permanent = true
+			freeUntil = time.Time{}
+			return
+		}
+		if !permanent && (freeUntil.IsZero() || end.After(freeUntil)) {
+			freeUntil = end
+		}
+	}
+
+	if selfEnd.IsZero() || selfEnd.After(now) {
+		if isFreeDiscount(status.Discount) {
+			addFree(selfEnd)
+		}
+		if is2XDiscount(status.Discount) {
+			mult = 2
+		}
+	}
+
+	if rule := status.PromotionRule; rule != nil && rule.Discount != "" {
+		start, err := parseOptionalTime(rule.StartTime, loc)
+		if err != nil {
+			return false, 0, time.Time{}, fmt.Errorf("invalid promotionRule.startTime: %w", err)
+		}
+		end, err := parseOptionalTime(rule.EndTime, loc)
+		if err != nil {
+			return false, 0, time.Time{}, fmt.Errorf("invalid promotionRule.endTime: %w", err)
+		}
+		if isActiveWindow(now, start, end) {
+			if isFreeDiscount(rule.Discount) {
+				addFree(end)
+			}
+			if is2XDiscount(rule.Discount) {
+				mult = 2
+			}
+		}
+	}
+
+	if msf := status.MallSingleFree; msf != nil && msf.Status == "ONGOING" {
+		start, err := parseOptionalTime(msf.StartDate, loc)
+		if err != nil {
+			return false, 0, time.Time{}, fmt.Errorf("invalid mallSingleFree.startDate: %w", err)
+		}
+		end, err := parseOptionalTime(msf.EndDate, loc)
+		if err != nil {
+			return false, 0, time.Time{}, fmt.Errorf("invalid mallSingleFree.endDate: %w", err)
+		}
+		if end.IsZero() {
+			return false, 0, time.Time{}, errors.New("ONGOING mallSingleFree missing endDate")
+		}
+		if isActiveWindow(now, start, end) {
+			addFree(end)
+		}
+	}
+
+	return free, mult, freeUntil, nil
 }
 
-func validateTorrent(data []byte) error {
-	if _, err := metainfo.Inspect(data); err != nil {
-		return fmt.Errorf("invalid torrent metainfo: %w", err)
+func isFreeDiscount(d string) bool { return d == "FREE" || d == "_2X_FREE" }
+func is2XDiscount(d string) bool   { return d == "_2X_FREE" || d == "_2X" || d == "_2X_PERCENT_50" }
+
+func isActiveWindow(now, start, end time.Time) bool {
+	if !start.IsZero() && now.Before(start) {
+		return false
 	}
+	if !end.IsZero() && !end.After(now) {
+		return false
+	}
+	return true
+}
+
+func (c *Client) newRequest(ctx context.Context, method, endpoint string, body io.Reader) (*http.Request, error) {
+	ep, err := url.Parse(endpoint)
+	if err != nil || ep.IsAbs() {
+		return nil, fmt.Errorf("mteam: invalid endpoint %q", endpoint)
+	}
+	u := *c.baseURL
+	u.Path = strings.TrimRight(c.baseURL.Path, "/") + ep.Path
+	u.RawQuery = ep.RawQuery
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	return req, nil
+}
+
+func readResponse(resp *http.Response) ([]byte, error) {
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxResponseBytes {
+		return nil, errors.New("response exceeds 16 MiB limit")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %s", resp.Status)
+	}
+	return data, nil
+}
+
+func decodeEnvelope(payload []byte, out any) error {
+	var env envelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	code, err := parseCode(env.Code)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("API error %d: %s", code, env.Message)
+	}
+	if isNullJSON(env.Data) {
+		return errors.New("missing response data")
+	}
+	return json.Unmarshal(env.Data, out)
+}
+
+func checkDownloadAPIError(payload []byte) error {
+	var env envelope
+	if json.Unmarshal(payload, &env) != nil {
+		return nil
+	}
+	code, err := parseCode(env.Code)
+	if err != nil || code == 0 {
+		return nil
+	}
+	if code == 1 && env.Message == "相同種子當天最多下載10次" {
+		return ErrTorrentDownloadLimit
+	}
+	return &DownloadRefusedError{Code: code}
+}
+
+func parseCode(raw json.RawMessage) (int64, error) {
+	if isNullJSON(raw) {
+		return 0, errors.New("missing response code")
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		text = strings.TrimSpace(string(raw))
+	}
+	code, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid response code %q", text)
+	}
+	return code, nil
+}
+
+func parseOptionalTime(raw json.RawMessage, loc *time.Location) (time.Time, error) {
+	if isNullJSON(raw) {
+		return time.Time{}, nil
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return time.Time{}, err
+	}
+	if text == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339, text); err == nil {
+		return t, nil
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04:05", text, loc)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid timestamp %q", text)
+	}
+	return t, nil
+}
+
+func isNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func redactURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		clone := *ue
+		clone.URL = "<redacted>"
+		return &clone
+	}
+	return err
+}
+
+type envelope struct {
+	Code    json.RawMessage `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+}
+
+type searchRequest struct {
+	PageNumber    int      `json:"pageNumber"`
+	PageSize      int      `json:"pageSize"`
+	Mode          string   `json:"mode"`
+	Discount      string   `json:"discount,omitempty"`
+	Categories    []string `json:"categories,omitempty"`
+	Teams         []string `json:"teams,omitempty"`
+	SortField     string   `json:"sortField"`
+	SortDirection string   `json:"sortDirection"`
+}
+
+type rawTorrent struct {
+	ID     stringOrNumber `json:"id"`
+	Name   string         `json:"name"`
+	Size   stringOrNumber `json:"size"`
+	Status rawStatus      `json:"status"`
+}
+
+type rawStatus struct {
+	Discount        string          `json:"discount"`
+	DiscountEndTime json.RawMessage `json:"discountEndTime"`
+	Seeders         stringOrNumber  `json:"seeders"`
+	Leechers        stringOrNumber  `json:"leechers"`
+	PromotionRule   *rawPromoRule   `json:"promotionRule"`
+	MallSingleFree  *rawSingleFree  `json:"mallSingleFree"`
+}
+
+type rawPromoRule struct {
+	Discount   string           `json:"discount"`
+	StartTime  json.RawMessage  `json:"startTime"`
+	EndTime    json.RawMessage  `json:"endTime"`
+	Categories []stringOrNumber `json:"categories"`
+	Teams      []stringOrNumber `json:"teams"`
+}
+
+type rawSingleFree struct {
+	Status    string          `json:"status"`
+	StartDate json.RawMessage `json:"startDate"`
+	EndDate   json.RawMessage `json:"endDate"`
+}
+
+type stringOrNumber string
+
+func (v *stringOrNumber) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return errors.New("unexpected null")
+	}
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		*v = stringOrNumber(s)
+		return nil
+	}
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err != nil {
+		return err
+	}
+	*v = stringOrNumber(num.String())
 	return nil
+}
+
+func (v stringOrNumber) Int64(field string) (int64, error) {
+	n, err := strconv.ParseInt(string(v), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid %s %q", field, string(v))
+	}
+	return n, nil
+}
+
+func stringList(values []stringOrNumber) []string {
+	var out []string
+	for _, v := range values {
+		if s := strings.TrimSpace(string(v)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
