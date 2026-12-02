@@ -7,7 +7,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Conventional Changelog](https://github.com/conventional-changelog/conventional-changelog-config-spec/blob/master/versions/2.2.0/README.md),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v0.4.7](https://github.com/liblaf/swarmfolio/releases/tag/v0.4.7) - 2026-10-13
+## [v0.5.0](https://github.com/liblaf/swarmfolio/releases/tag/v0.5.0) - 2026-12-02
+
+### 💥 BREAKING CHANGES
+
+- Removes the `guard` subcommand,
+`swarmfolio-guard.service`, and the legacy `[portfolio]`, `[policy]`,
+and `[http]` TOML tables (along with `snake_case` keys and aliases).
+Requires qBittorrent 5.2+ and migrates configuration to kebab-case keys
+under `[mteam]`, `[qbittorrent]`, `[strategy]`, `[strategy.cleanup]`,
+`[strategy.reclaim]`, and `[strategy.add]`. - [2b3c96d](https://github.com/liblaf/swarmfolio/commit/2b3c96d0193317f4668f943c6dc69b3c0ef2ca82) by [@liblaf](https://github.com/liblaf)
+
+### ✨ Features
+
+- **\[breaking\]** replace optimizer with stateless 3-stage strategy - [2b3c96d](https://github.com/liblaf/swarmfolio/commit/2b3c96d0193317f4668f943c6dc69b3c0ef2ca82) by [@liblaf](https://github.com/liblaf)
+
+### 🐛 Bug Fixes
+
+- **(deps)** update module golang.org/x/sys to v0.50.0 (#35) - [74b370c](https://github.com/liblaf/swarmfolio/commit/74b370ce876748e43b42a95ff2f1d08009cd92b8) by [@renovate[bot]](https://github.com/apps/renovate)
+
+### ⚙️ Continuous Integrations
+
+- **(deps)** update actions/setup-go digest to d8cbb80 (#38) - [1bc554a](https://github.com/liblaf/swarmfolio/commit/1bc554aa28466f9dbc5f37fd2c1060ba6d4dada8) by [@renovate[bot]](https://github.com/apps/renovate)
+
+### ❤️ Contributors
+
+- [@liblaf](https://github.com/liblaf)
+- [@liblaf-copier[bot]](https://github.com/apps/liblaf-copier)
+- [@renovate[bot]](https://github.com/apps/renovate)
+
+## [v0.4.7](https://github.com/liblaf/swarmfolio/releases/tag/v0.4.7) - 2026-10-18
 
 ### ⚙️ Continuous Integrations
 
@@ -15,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ❤️ Contributors
 
+- [@liblaf-release-please[bot]](https://github.com/apps/liblaf-release-please)
 - [@renovate[bot]](https://github.com/apps/renovate)
 - [@liblaf-copier[bot]](https://github.com/apps/liblaf-copier)
 
