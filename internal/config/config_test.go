@@ -22,11 +22,8 @@ func TestParseMinimalConfigDefaults(t *testing.T) {
 	if s.Strategy.MinFreeBytes != 1<<40 || s.Strategy.FreeleechBuffer != time.Hour {
 		t.Fatalf("Strategy = %#v", s.Strategy)
 	}
-	if s.Strategy.Cleanup.GracePeriod != 5*time.Minute || s.Strategy.Cleanup.MaxIdle != 7*24*time.Hour {
+	if s.Strategy.Cleanup.GracePeriod != 5*time.Minute {
 		t.Fatalf("Cleanup = %#v", s.Strategy.Cleanup)
-	}
-	if s.Strategy.Reclaim.MinSeedingTime != 7*24*time.Hour {
-		t.Fatalf("Reclaim = %#v", s.Strategy.Reclaim)
 	}
 	if s.Strategy.Add.MinSizeBytes != 1<<30 || s.Strategy.Add.MaxSizeBytes != 128<<30 {
 		t.Fatalf("size bounds = [%d, %d]", s.Strategy.Add.MinSizeBytes, s.Strategy.Add.MaxSizeBytes)
@@ -34,7 +31,7 @@ func TestParseMinimalConfigDefaults(t *testing.T) {
 	if s.Strategy.Add.EstimatedDownloadRate != 12_500_000 {
 		t.Fatalf("EstimatedDownloadRate = %d, want 12500000 (100 Mbps)", s.Strategy.Add.EstimatedDownloadRate)
 	}
-	if s.Strategy.Add.MinLeechersPerSeeder != 1.0 || s.Strategy.Add.MaxAdditions != 8 || s.Strategy.Add.MaxDownloading != 3 {
+	if s.Strategy.Add.MinLeechersPerSeeder != 1.0 || s.Strategy.Add.MaxDownloading != 3 {
 		t.Fatalf("Add = %#v", s.Strategy.Add)
 	}
 }
@@ -62,17 +59,12 @@ freeleech-buffer = "30m"
 
 [strategy.cleanup]
 grace-period = "10m"
-max-idle = "3d"
-
-[strategy.reclaim]
-min-seeding-time = "14d"
 
 [strategy.add]
 min-size = "2 GiB"
 max-size = "64 GiB"
 min-leechers-per-seeder = 1.5
 estimated-download-rate = "200 Mbps"
-max-additions = 4
 max-downloading = 2
 `
 	s, err := Parse([]byte(input))
@@ -88,13 +80,10 @@ max-downloading = 2
 	if s.Strategy.MinFreeBytes != 2<<40 || s.Strategy.FreeleechBuffer != 30*time.Minute {
 		t.Fatalf("Strategy = %#v", s.Strategy)
 	}
-	if s.Strategy.Cleanup.GracePeriod != 10*time.Minute || s.Strategy.Cleanup.MaxIdle != 3*24*time.Hour {
+	if s.Strategy.Cleanup.GracePeriod != 10*time.Minute {
 		t.Fatalf("Cleanup = %#v", s.Strategy.Cleanup)
 	}
-	if s.Strategy.Reclaim.MinSeedingTime != 14*24*time.Hour {
-		t.Fatalf("Reclaim = %#v", s.Strategy.Reclaim)
-	}
-	if s.Strategy.Add.MinSizeBytes != 2<<30 || s.Strategy.Add.MaxSizeBytes != 64<<30 || s.Strategy.Add.MinLeechersPerSeeder != 1.5 || s.Strategy.Add.EstimatedDownloadRate != 25_000_000 || s.Strategy.Add.MaxAdditions != 4 || s.Strategy.Add.MaxDownloading != 2 {
+	if s.Strategy.Add.MinSizeBytes != 2<<30 || s.Strategy.Add.MaxSizeBytes != 64<<30 || s.Strategy.Add.MinLeechersPerSeeder != 1.5 || s.Strategy.Add.EstimatedDownloadRate != 25_000_000 || s.Strategy.Add.MaxDownloading != 2 {
 		t.Fatalf("Add = %#v", s.Strategy.Add)
 	}
 }
@@ -118,12 +107,12 @@ func TestParseRejectsUnknownFieldsAndBadValues(t *testing.T) {
 		"zero min free":         "[mteam]\napi-key = \"k\"\n[strategy]\nmin-free = \"0 B\"\n",
 		"negative buffer":       "[mteam]\napi-key = \"k\"\n[strategy]\nfreeleech-buffer = \"-1m\"\n",
 		"negative grace":        "[mteam]\napi-key = \"k\"\n[strategy.cleanup]\ngrace-period = \"-1m\"\n",
-		"zero max idle":         "[mteam]\napi-key = \"k\"\n[strategy.cleanup]\nmax-idle = \"0s\"\n",
-		"negative seeding time": "[mteam]\napi-key = \"k\"\n[strategy.reclaim]\nmin-seeding-time = \"-1h\"\n",
+		"removed max idle":      "[mteam]\napi-key = \"k\"\n[strategy.cleanup]\nmax-idle = \"7d\"\n",
+		"removed reclaim":       "[mteam]\napi-key = \"k\"\n[strategy.reclaim]\nmin-seeding-time = \"7d\"\n",
 		"bad size range":        "[mteam]\napi-key = \"k\"\n[strategy.add]\nmin-size = \"10 GiB\"\nmax-size = \"5 GiB\"\n",
 		"negative ratio":        "[mteam]\napi-key = \"k\"\n[strategy.add]\nmin-leechers-per-seeder = -0.1\n",
 		"zero rate":             "[mteam]\napi-key = \"k\"\n[strategy.add]\nestimated-download-rate = \"0 Mbps\"\n",
-		"zero max additions":    "[mteam]\napi-key = \"k\"\n[strategy.add]\nmax-additions = 0\n",
+		"removed max additions": "[mteam]\napi-key = \"k\"\n[strategy.add]\nmax-additions = 8\n",
 		"zero max downloading":  "[mteam]\napi-key = \"k\"\n[strategy.add]\nmax-downloading = 0\n",
 	} {
 		t.Run(name, func(t *testing.T) {

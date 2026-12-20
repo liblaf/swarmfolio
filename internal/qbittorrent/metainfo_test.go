@@ -61,6 +61,25 @@ func TestSetTorrentCommentInsertsInSortedOrderWhenAbsent(t *testing.T) {
 	}
 }
 
+func TestExtractInfoHashesMatchesSetTorrentComment(t *testing.T) {
+	t.Parallel()
+	raw := []byte("d8:announce1:a4:infod4:name1:xee")
+	got, err := ExtractInfoHashes(raw)
+	if err != nil {
+		t.Fatalf("ExtractInfoHashes: %v", err)
+	}
+	_, want, err := SetTorrentComment(raw, "42")
+	if err != nil {
+		t.Fatalf("SetTorrentComment: %v", err)
+	}
+	if got != want {
+		t.Fatalf("ExtractInfoHashes = %+v, want %+v", got, want)
+	}
+	if _, err := ExtractInfoHashes([]byte("not-bencode")); err == nil {
+		t.Fatal("expected error for invalid bencode")
+	}
+}
+
 func TestSetTorrentCommentRejectsInvalidInput(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

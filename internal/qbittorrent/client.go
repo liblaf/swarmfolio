@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -63,6 +64,15 @@ type Torrent struct {
 	State        string
 	Category     string
 	Comment      string
+	SavePath     string
+	DownloadPath string
+	Files        []string
+}
+
+// Category is one qBittorrent category from /api/v2/torrents/categories.
+type Category struct {
+	SavePath     string `json:"savePath"`
+	DownloadPath any    `json:"download_path"` // null inherits, false disables, a string sets the path.
 }
 
 // AddRequest is the data qBittorrent needs to add one torrent.
@@ -70,7 +80,9 @@ type AddRequest struct {
 	Metainfo     []byte
 	MetainfoName string
 	Category     string
+	SavePath     string
 	AutoTMM      bool
+	Stopped      bool
 }
 
 // ParseMTeamID parses an exact positive decimal M-Team torrent ID from a
@@ -123,8 +135,12 @@ func New(config Config) (*Client, error) {
 }
 
 // Torrents lists all torrents known to qBittorrent.
-func (c *Client) Torrents(ctx context.Context) ([]Torrent, error) {
-	payload, err := c.get(ctx, "torrents/info", nil)
+func (c *Client) Torrents(ctx context.Context, includeFiles bool) ([]Torrent, error) {
+	var query url.Values
+	if includeFiles {
+		query = url.Values{"includeFiles": {"true"}}
+	}
+	payload, err := c.get(ctx, "torrents/info", query)
 	if err != nil {
 		return nil, err
 	}
@@ -147,26 +163,20 @@ func (c *Client) Torrents(ctx context.Context) ([]Torrent, error) {
 	return torrents, nil
 }
 
-// CategoryExists verifies that category is configured in qBittorrent.
-func (c *Client) CategoryExists(ctx context.Context, category string) error {
-	if category == "" {
-		return errors.New("qBittorrent category is required")
-	}
+// Categories returns the qBittorrent categories keyed by name.
+func (c *Client) Categories(ctx context.Context) (map[string]Category, error) {
 	payload, err := c.get(ctx, "torrents/categories", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var categories map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &categories); err != nil {
-		return fmt.Errorf("decode categories response: %w", err)
+	var raw map[string]Category
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return nil, fmt.Errorf("decode categories response: %w", err)
 	}
-	if categories == nil {
-		return errors.New("qBittorrent categories response must be an object, not null")
+	if raw == nil {
+		return nil, errors.New("qBittorrent categories response must be an object, not null")
 	}
-	if _, ok := categories[category]; !ok {
-		return fmt.Errorf("qBittorrent category %q does not exist", category)
-	}
-	return nil
+	return raw, nil
 }
 
 // FreeSpace returns qBittorrent's server_state.free_space_on_disk estimate for
@@ -194,28 +204,53 @@ func (c *Client) FreeSpace(ctx context.Context) (int64, error) {
 	return *data.ServerState.FreeSpaceOnDisk, nil
 }
 
-// PreallocateAll reports qBittorrent's preallocate_all preference.
-func (c *Client) PreallocateAll(ctx context.Context) (bool, error) {
-	payload, err := c.get(ctx, "app/preferences", nil)
+// ParseMetadata asks qBittorrent for the relative file paths without adding a torrent.
+func (c *Client) ParseMetadata(ctx context.Context, metainfo []byte) ([]string, error) {
+	payload, err := c.upload(ctx, "torrents/parseMetadata", AddRequest{Metainfo: metainfo}, nil)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	var prefs struct {
-		PreallocateAll *bool `json:"preallocate_all"`
+	var parsed []struct {
+		Info struct {
+			Files []struct{ Path string } `json:"files"`
+		} `json:"info"`
 	}
-	if err := json.Unmarshal(payload, &prefs); err != nil {
-		return false, fmt.Errorf("decode preferences response: %w", err)
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return nil, fmt.Errorf("decode torrent metadata: %w", err)
 	}
-	if prefs.PreallocateAll == nil {
-		return false, errors.New("qBittorrent preferences response lacks preallocate_all")
+	if len(parsed) != 1 || len(parsed[0].Info.Files) == 0 {
+		return nil, errors.New("expected qBittorrent metadata for one torrent with files")
 	}
-	return *prefs.PreallocateAll, nil
+	files := make([]string, len(parsed[0].Info.Files))
+	for i, file := range parsed[0].Info.Files {
+		if !fs.ValidPath(file.Path) || file.Path == "." {
+			return nil, fmt.Errorf("invalid qBittorrent metadata path %q", file.Path)
+		}
+		files[i] = file.Path
+	}
+	return files, nil
 }
 
-// Add uploads metainfo to qBittorrent and starts it immediately.
+// Add uploads metainfo to qBittorrent.
 func (c *Client) Add(ctx context.Context, request AddRequest) error {
+	fields := map[string]string{
+		"category": request.Category,
+		"autoTMM":  strconv.FormatBool(request.AutoTMM),
+		"stopped":  strconv.FormatBool(request.Stopped),
+	}
+	if request.SavePath != "" {
+		fields["savepath"] = request.SavePath
+	}
+	payload, err := c.upload(ctx, "torrents/add", request, fields)
+	if err != nil {
+		return err
+	}
+	return requireMutationAck("torrents/add", payload)
+}
+
+func (c *Client) upload(ctx context.Context, endpoint string, request AddRequest, fields map[string]string) ([]byte, error) {
 	if len(request.Metainfo) == 0 {
-		return errors.New("torrent metainfo is required")
+		return nil, errors.New("torrent metainfo is required")
 	}
 
 	var body bytes.Buffer
@@ -226,25 +261,20 @@ func (c *Client) Add(ctx context.Context, request AddRequest) error {
 	}
 	part, err := writer.CreateFormFile("torrents", name)
 	if err != nil {
-		return fmt.Errorf("create metainfo form field: %w", err)
+		return nil, fmt.Errorf("create metainfo form field: %w", err)
 	}
 	if _, err := part.Write(request.Metainfo); err != nil {
-		return fmt.Errorf("write metainfo form field: %w", err)
+		return nil, fmt.Errorf("write metainfo form field: %w", err)
 	}
-	if err := writer.WriteField("category", request.Category); err != nil {
-		return fmt.Errorf("write category form field: %w", err)
-	}
-	if err := writer.WriteField("autoTMM", strconv.FormatBool(request.AutoTMM)); err != nil {
-		return fmt.Errorf("write autoTMM form field: %w", err)
-	}
-	if err := writer.WriteField("stopped", "false"); err != nil {
-		return fmt.Errorf("write stopped form field: %w", err)
+	for key, value := range fields {
+		if err := writer.WriteField(key, value); err != nil {
+			return nil, fmt.Errorf("write %s form field: %w", key, err)
+		}
 	}
 	if err := writer.Close(); err != nil {
-		return fmt.Errorf("finish multipart request: %w", err)
+		return nil, fmt.Errorf("finish multipart request: %w", err)
 	}
-
-	return c.mutate(ctx, "torrents/add", body.Bytes(), writer.FormDataContentType())
+	return c.request(ctx, http.MethodPost, endpoint, &body, writer.FormDataContentType(), nil)
 }
 
 // Delete removes torrents, deleting downloaded files when deleteFiles is true.
@@ -252,10 +282,15 @@ func (c *Client) Delete(ctx context.Context, hashes []string, deleteFiles bool) 
 	if err := validateHashes(hashes); err != nil {
 		return err
 	}
-	return c.formMutate(ctx, "torrents/delete", url.Values{
+	form := url.Values{
 		"hashes":      {strings.Join(hashes, "|")},
 		"deleteFiles": {strconv.FormatBool(deleteFiles)},
-	})
+	}
+	payload, err := c.request(ctx, http.MethodPost, "torrents/delete", strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", nil)
+	if err != nil {
+		return err
+	}
+	return requireMutationAck("torrents/delete", payload)
 }
 
 func validateHashes(hashes []string) error {
@@ -271,30 +306,10 @@ func validateHashes(hashes []string) error {
 }
 
 func (c *Client) get(ctx context.Context, endpoint string, query url.Values) ([]byte, error) {
-	response, err := c.request(ctx, http.MethodGet, endpoint, nil, "", query)
-	if err != nil {
-		return nil, err
-	}
-	return readSuccessBody(response)
+	return c.request(ctx, http.MethodGet, endpoint, nil, "", query)
 }
 
-func (c *Client) formMutate(ctx context.Context, endpoint string, form url.Values) error {
-	return c.mutate(ctx, endpoint, []byte(form.Encode()), "application/x-www-form-urlencoded")
-}
-
-func (c *Client) mutate(ctx context.Context, endpoint string, body []byte, contentType string) error {
-	response, err := c.request(ctx, http.MethodPost, endpoint, bytes.NewReader(body), contentType, nil)
-	if err != nil {
-		return err
-	}
-	payload, err := readSuccessBody(response)
-	if err != nil {
-		return err
-	}
-	return requireMutationAck(endpoint, payload)
-}
-
-func (c *Client) request(ctx context.Context, method, endpoint string, body io.Reader, contentType string, query url.Values) (*http.Response, error) {
+func (c *Client) request(ctx context.Context, method, endpoint string, body io.Reader, contentType string, query url.Values) ([]byte, error) {
 	u := *c.baseURL
 	u.Path = path.Join(c.baseURL.Path, endpoint)
 	u.RawQuery = query.Encode()
@@ -314,10 +329,6 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body io.R
 	if err != nil {
 		return nil, fmt.Errorf("qBittorrent %s %s: %w", method, endpoint, err)
 	}
-	return response, nil
-}
-
-func readSuccessBody(response *http.Response) ([]byte, error) {
 	defer response.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
@@ -329,7 +340,7 @@ func readSuccessBody(response *http.Response) ([]byte, error) {
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return nil, fmt.Errorf("qBittorrent returned HTTP %d", response.StatusCode)
 	}
-	if strings.TrimSpace(string(payload)) == "Fails." {
+	if bytes.Equal(bytes.TrimSpace(payload), []byte("Fails.")) {
 		return nil, errors.New("qBittorrent rejected request: Fails.")
 	}
 	return payload, nil
@@ -359,20 +370,23 @@ func requireMutationAck(endpoint string, payload []byte) error {
 }
 
 type torrentResponse struct {
-	Hash         *string  `json:"hash"`
-	Name         *string  `json:"name"`
-	Size         *int64   `json:"size"`
-	AmountLeft   *int64   `json:"amount_left"`
-	Progress     *float64 `json:"progress"`
-	Popularity   *float64 `json:"popularity"`
-	Availability *float64 `json:"availability"`
-	SeedingTime  *int64   `json:"seeding_time"`
-	AddedOn      *int64   `json:"added_on"`
-	LastActivity *int64   `json:"last_activity"`
-	ETA          *int64   `json:"eta"`
-	State        *string  `json:"state"`
-	Category     *string  `json:"category"`
-	Comment      *string  `json:"comment"`
+	Hash         *string                 `json:"hash"`
+	Name         *string                 `json:"name"`
+	Size         *int64                  `json:"size"`
+	AmountLeft   *int64                  `json:"amount_left"`
+	Progress     *float64                `json:"progress"`
+	Popularity   *float64                `json:"popularity"`
+	Availability *float64                `json:"availability"`
+	SeedingTime  *int64                  `json:"seeding_time"`
+	AddedOn      *int64                  `json:"added_on"`
+	LastActivity *int64                  `json:"last_activity"`
+	ETA          *int64                  `json:"eta"`
+	State        *string                 `json:"state"`
+	Category     *string                 `json:"category"`
+	Comment      *string                 `json:"comment"`
+	SavePath     string                  `json:"save_path"`
+	DownloadPath string                  `json:"download_path"`
+	Files        []struct{ Name string } `json:"files"`
 }
 
 func (r torrentResponse) torrent() (Torrent, error) {
@@ -406,6 +420,10 @@ func (r torrentResponse) torrent() (Torrent, error) {
 	case r.Comment == nil:
 		return Torrent{}, errors.New("missing required field \"comment\" (qBittorrent 5.2+ required)")
 	}
+	files := make([]string, len(r.Files))
+	for i, file := range r.Files {
+		files[i] = file.Name
+	}
 	seedingSeconds := max(int64(0), *r.SeedingTime)
 	return Torrent{
 		Hash:         *r.Hash,
@@ -422,6 +440,9 @@ func (r torrentResponse) torrent() (Torrent, error) {
 		State:        *r.State,
 		Category:     *r.Category,
 		Comment:      *r.Comment,
+		SavePath:     r.SavePath,
+		DownloadPath: r.DownloadPath,
+		Files:        files,
 	}, nil
 }
 

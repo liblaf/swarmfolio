@@ -17,13 +17,6 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const Example = `# Swarmfolio is stateless. qBittorrent and M-Team are its only sources of truth.
-# Optional settings use the documented defaults; see README for overrides.
-
-[mteam]
-api-key = ""
-`
-
 type Settings struct {
 	Path        string
 	MTeam       MTeam
@@ -51,17 +44,11 @@ type Strategy struct {
 	MinFreeBytes    int64
 	FreeleechBuffer time.Duration
 	Cleanup         Cleanup
-	Reclaim         Reclaim
 	Add             Add
 }
 
 type Cleanup struct {
 	GracePeriod time.Duration
-	MaxIdle     time.Duration
-}
-
-type Reclaim struct {
-	MinSeedingTime time.Duration
 }
 
 type Add struct {
@@ -69,7 +56,6 @@ type Add struct {
 	MaxSizeBytes          int64
 	MinLeechersPerSeeder  float64
 	EstimatedDownloadRate int64 // Bytes per second.
-	MaxAdditions          int
 	MaxDownloading        int
 }
 
@@ -99,17 +85,11 @@ type fileStrategy struct {
 	MinFree         *string     `toml:"min-free"`
 	FreeleechBuffer *string     `toml:"freeleech-buffer"`
 	Cleanup         fileCleanup `toml:"cleanup"`
-	Reclaim         fileReclaim `toml:"reclaim"`
 	Add             fileAdd     `toml:"add"`
 }
 
 type fileCleanup struct {
 	GracePeriod *string `toml:"grace-period"`
-	MaxIdle     *string `toml:"max-idle"`
-}
-
-type fileReclaim struct {
-	MinSeedingTime *string `toml:"min-seeding-time"`
 }
 
 type fileAdd struct {
@@ -117,7 +97,6 @@ type fileAdd struct {
 	MaxSize               *string  `toml:"max-size"`
 	MinLeechersPerSeeder  *float64 `toml:"min-leechers-per-seeder"`
 	EstimatedDownloadRate *string  `toml:"estimated-download-rate"`
-	MaxAdditions          *int     `toml:"max-additions"`
 	MaxDownloading        *int     `toml:"max-downloading"`
 }
 
@@ -177,14 +156,6 @@ func Parse(data []byte) (Settings, error) {
 	if err != nil {
 		return Settings{}, fmt.Errorf("strategy.cleanup.grace-period: %w", err)
 	}
-	maxIdle, err := ParseDuration(strDefault(raw.Strategy.Cleanup.MaxIdle, "7d"))
-	if err != nil {
-		return Settings{}, fmt.Errorf("strategy.cleanup.max-idle: %w", err)
-	}
-	minSeedingTime, err := ParseDuration(strDefault(raw.Strategy.Reclaim.MinSeedingTime, "7d"))
-	if err != nil {
-		return Settings{}, fmt.Errorf("strategy.reclaim.min-seeding-time: %w", err)
-	}
 	minSizeBytes, err := ParseBytes(strDefault(raw.Strategy.Add.MinSize, "1 GiB"))
 	if err != nil {
 		return Settings{}, fmt.Errorf("strategy.add.min-size: %w", err)
@@ -227,17 +198,12 @@ func Parse(data []byte) (Settings, error) {
 			FreeleechBuffer: freeBuffer,
 			Cleanup: Cleanup{
 				GracePeriod: gracePeriod,
-				MaxIdle:     maxIdle,
-			},
-			Reclaim: Reclaim{
-				MinSeedingTime: minSeedingTime,
 			},
 			Add: Add{
 				MinSizeBytes:          minSizeBytes,
 				MaxSizeBytes:          maxSizeBytes,
 				MinLeechersPerSeeder:  floatDefault(raw.Strategy.Add.MinLeechersPerSeeder, 1.0),
 				EstimatedDownloadRate: estRate,
-				MaxAdditions:          intDefault(raw.Strategy.Add.MaxAdditions, 8),
 				MaxDownloading:        intDefault(raw.Strategy.Add.MaxDownloading, 3),
 			},
 		},
@@ -285,12 +251,6 @@ func (s Settings) validate() error {
 	if s.Strategy.Cleanup.GracePeriod < 0 {
 		return errors.New("strategy.cleanup.grace-period must be non-negative")
 	}
-	if s.Strategy.Cleanup.MaxIdle <= 0 {
-		return errors.New("strategy.cleanup.max-idle must be positive")
-	}
-	if s.Strategy.Reclaim.MinSeedingTime < 0 {
-		return errors.New("strategy.reclaim.min-seeding-time must be non-negative")
-	}
 	if s.Strategy.Add.MinSizeBytes <= 0 || s.Strategy.Add.MaxSizeBytes < s.Strategy.Add.MinSizeBytes {
 		return errors.New("strategy.add size bounds must satisfy 0 < min-size <= max-size")
 	}
@@ -299,9 +259,6 @@ func (s Settings) validate() error {
 	}
 	if s.Strategy.Add.EstimatedDownloadRate <= 0 {
 		return errors.New("strategy.add.estimated-download-rate must be positive")
-	}
-	if s.Strategy.Add.MaxAdditions < 1 {
-		return errors.New("strategy.add.max-additions must be positive")
 	}
 	if s.Strategy.Add.MaxDownloading < 1 {
 		return errors.New("strategy.add.max-downloading must be positive")

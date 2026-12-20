@@ -13,7 +13,7 @@
 
 </div>
 
-Swarmfolio is a stateless, HTTP-only M-Team freeleech automation tool for qBittorrent. It runs every 5 minutes to clean up stale or failing torrents, keep at least **1 TiB** of free disk space, and add top freeleech torrents for upload traffic.
+Swarmfolio is a stateless, HTTP-only M-Team freeleech automation tool for qBittorrent. It runs every 5 minutes to clean up unsafe or failing downloads, keep at least **1 TiB** of free disk space, and add top freeleech torrents for upload traffic.
 
 ## 🧠 Strategy
 
@@ -33,25 +33,26 @@ Every torrent's effective free status, upload multiplier (`1×` or `2×`), and l
    - Hard error states (`error`, `missingFiles`, `unknown`).
    - Incomplete downloads (`Progress < 1`):
      - Checked against M-Team `INCOMPLETE` offers using the M-Team ID in qBittorrent's `comment` field: removed immediately if no longer free or if `now + 1h > free_until`.
-     - After the 5-minute grace period (`AddedOn >= 5m`): removed if missing from M-Team's incomplete list, if `stoppedDL`/`pausedDL`, if `stalledDL` with `>= 5m` idle, or (outside `checking*`/`allocating`/`moving`) if `now + eta + 1h > free_until`, `eta` is infinite (`8640000s` sentinel) with `>= 5m` idle, or `availability < 1`.
-   - Completed seeds (`Progress >= 1`):
-     - Idle for `>= 7d` without upload (`now - LastActivity >= 7d`).
+     - After the 5-minute grace period (`AddedOn >= 5m`): removed if `stalledDL` with `>= 5m` idle, or (outside `checking*`/`allocating`/`moving`) if missing from M-Team's incomplete list, if `now + eta + 1h > free_until`, or if `eta` is infinite (`8640000s` sentinel) with `>= 5m` idle.
+   - Completed seeds (`Progress >= 1`): healthy seeds are retired by qBittorrent's per-category share limits rather than Swarmfolio.
 
 2. **Disk Space Reclaim** (unbounded, guarantees `>= 1 TiB` available):
    - Uses `free_space_on_disk` directly when qBittorrent has `preallocate_all = true`, or `free_space_on_disk - outstanding` (`∑ amount_left`) otherwise.
-   - If available space is still `< 1 TiB` after cleanup, evicts managed torrents by `popularity ASC` in three tiers until `>= 1 TiB`:
-     1. Completed seeds seeded `>= 7d`.
-     2. Completed seeds seeded `< 7d`.
-     3. Incomplete managed downloads.
+   - If available space is still `< 1 TiB` after cleanup, evicts managed torrents by `popularity ASC` in two tiers until `>= 1 TiB`:
+     1. Completed seeds.
+     2. Incomplete managed downloads.
 
-3. **Candidate Discovery, Filtering & Additions** (max **8** additions per run, capped at **3** concurrent managed downloads):
+3. **Candidate Discovery, Filtering & Additions** (capped at **3** concurrent managed downloads):
    - Skips M-Team search entirely when download slots are full or spare space above `1 TiB` is `< min-size`.
    - Checks `POST /api/system/promotion/rules`:
      - During a site-wide free event: 1 unfiltered `POST /api/torrent/search` (`mode="all"`, `LEECHERS DESC`, `pageSize=200`).
      - Otherwise: `FREE` + `_2X_FREE` searches (`mode="all"`, `LEECHERS DESC`, `pageSize=200`), `POST /api/mall/getGlobalFreeSingleListV2` (`normalList` + `ONGOING` only), and any active scoped promotion rules.
    - Filters: verified free, `1 GiB <= size <= 128 GiB`, `seeders >= 1`, `leechers / seeders >= 1`, remaining free time `> size / 100 Mbps + 1h` (permanent free always passes), and not already present in qBittorrent (deduplicated via `comment` M-Team ID before requesting download tokens, and by `info_hash` before adding).
    - Ranks descending by `upload_multiplier * leechers / (seeders + 1)`.
-   - Adds up to `min(max-additions, max-downloading - active_incomplete)` torrents that fit within the spare space above `1 TiB` (never evicting existing seeds to make room).
+   - On apply, requests existing files with `torrents/info?includeFiles=true` and calls `torrents/parseMetadata` once per candidate that passes the hash check. If any save or temporary file path overlaps an existing task or an earlier addition in this run, skips the candidate and tries the next one. Dry runs skip this check.
+   - Adds up to `max-downloading - active_incomplete` torrents that fit within the spare space above `1 TiB` (never evicting existing seeds to make room).
+
+Resolve any existing overlaps before enabling automation. Path checks use a snapshot, so coordinate other additions and moves. If an existing torrent lacks a file list, Swarmfolio stops additions for that run. Cleanup still deletes files without checking for shared paths.
 
 ## 📦 Installation
 
@@ -61,18 +62,11 @@ Download an archive from [the latest release](https://github.com/liblaf/swarmfol
 go install github.com/liblaf/swarmfolio/cmd/swarmfolio@latest
 ```
 
-Swarmfolio targets qBittorrent 5.2+ (which exposes `comment`, `popularity`, and `availability` in `/api/v2/torrents/info`).
+Swarmfolio targets qBittorrent 5.2+ (which exposes `comment` and `popularity` in `/api/v2/torrents/info` and supports per-category share limits).
 
 ## ⚙️ Configuration
 
-Initialize the configuration file:
-
-```bash
-swarmfolio config init
-swarmfolio config path
-```
-
-Minimal configuration:
+Create `~/.config/swarmfolio/config.toml` (or pass `--config <path>`):
 
 ```toml
 [mteam]
@@ -101,40 +95,93 @@ freeleech-buffer = "1h"
 
 [strategy.cleanup]
 grace-period = "5m"
-max-idle = "7d"
-
-[strategy.reclaim]
-min-seeding-time = "7d"
 
 [strategy.add]
 min-size = "1 GiB"
 max-size = "128 GiB"
 min-leechers-per-seeder = 1.0
 estimated-download-rate = "100 Mbps"
-max-additions = 8
 max-downloading = 3
 ```
 
-Create the configured category (`swarmfolio`) in qBittorrent before running. Preview a read-only pass (zero download token quota used) or apply changes:
+Create the configured category (`swarmfolio`) in qBittorrent before running, and set its per-category share limits in qBittorrent (for example, seeding time / inactive seeding time with `Remove torrent and its files`) to retire completed seeds. Preview a read-only pass (zero download token quota used) or apply changes:
 
 ```bash
-swarmfolio plan
-swarmfolio run --apply
-swarmfolio plan --json
+swarmfolio sync --dry-run
+swarmfolio sync
 ```
+
+## 🧰 M-Team & qBittorrent CLI
+
+`swarmfolio mteam` queries the M-Team API directly and outputs raw unwrapped `data` JSON:
+
+```bash
+swarmfolio mteam search "Frieren" --mode normal
+swarmfolio mteam search --category 405 --discount FREE --sort-field SEEDERS --sort-dir DESC
+swarmfolio mteam detail 1098363 826198
+swarmfolio mteam files 1098363 826198
+swarmfolio mteam comments 1098363 826198
+swarmfolio mteam categories
+swarmfolio mteam download 1098363 -o 1098363.torrent
+swarmfolio mteam api /api/system/promotion/rules
+```
+
+`swarmfolio qbt` inspects qBittorrent (JSON output) and adds local `.torrent` files or M-Team IDs into existing categories (stamping `comment` with the numeric M-Team ID and refusing the managed `qbittorrent.category`):
+
+```bash
+swarmfolio qbt categories
+swarmfolio qbt list --category Anime
+swarmfolio qbt add --mteam 1098363 --category Anime
+swarmfolio qbt add ./movie.torrent --category Movie --stopped
+```
+
+`qbt add` checks the whole batch for file conflicts before submitting any additions. It reads qBittorrent’s storage preferences once per batch.
 
 ## ⏱️ Unattended Operation (Linux)
 
-Install the embedded systemd user service and 5-minute timer:
+Write `~/.config/systemd/user/swarmfolio.service`:
+
+```ini
+[Unit]
+Description=Run Swarmfolio M-Team freeleech pass
+Documentation=https://github.com/liblaf/swarmfolio
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecSearchPath=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=swarmfolio sync
+TimeoutStartSec=5m
+```
+
+Write `~/.config/systemd/user/swarmfolio.timer`:
+
+```ini
+[Unit]
+Description=Run Swarmfolio every 5 minutes
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=5m
+RandomizedDelaySec=10s
+Unit=swarmfolio.service
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable the timer (and run `loginctl enable-linger "$USER"` if it must run while logged out):
 
 ```bash
-swarmfolio systemd install --force
+systemctl --user daemon-reload
+systemctl --user enable --now swarmfolio.timer
 systemctl --user list-timers swarmfolio.timer
 ```
 
-Use `swarmfolio systemd uninstall` to stop and remove the units, and `loginctl enable-linger "$USER"` if the timer must run while logged out.
+## 🐚 Shell Completion
 
-## 🐟 Fish Completion
+Supports `bash`, `zsh`, `fish`, and `powershell`:
 
 ```fish
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"

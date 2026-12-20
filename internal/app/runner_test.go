@@ -6,7 +6,9 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,12 +29,24 @@ type fakeQB struct {
 	deleted        [][]string
 	added          []string
 	addedMeta      [][]byte
+	parsed         int
+	files          [][]string
 }
 
-func (f *fakeQB) Torrents(context.Context) ([]qbittorrent.Torrent, error) { return f.torrents, nil }
-func (f *fakeQB) CategoryExists(context.Context, string) error            { return nil }
-func (f *fakeQB) FreeSpace(context.Context) (int64, error)                { return f.freeSpace, nil }
-func (f *fakeQB) PreallocateAll(context.Context) (bool, error)            { return f.preallocateAll, nil }
+func (f *fakeQB) Torrents(context.Context, bool) ([]qbittorrent.Torrent, error) {
+	return f.torrents, nil
+}
+func (f *fakeQB) Storage(context.Context, string, string) (qbittorrent.Storage, error) {
+	return qbittorrent.Storage{SavePath: "/data", PreallocateAll: f.preallocateAll}, nil
+}
+func (f *fakeQB) FreeSpace(context.Context) (int64, error) { return f.freeSpace, nil }
+func (f *fakeQB) ParseMetadata(context.Context, []byte) ([]string, error) {
+	f.parsed++
+	if f.files != nil {
+		return f.files[f.parsed-1], nil
+	}
+	return []string{"file"}, nil
+}
 func (f *fakeQB) Add(_ context.Context, req qbittorrent.AddRequest) error {
 	f.added = append(f.added, req.MetainfoName)
 	f.addedMeta = append(f.addedMeta, slices.Clone(req.Metainfo))
@@ -90,7 +104,8 @@ func TestPlanIsReadOnlyAndSkipsDownloadQuota(t *testing.T) {
 	qb := &fakeQB{
 		freeSpace: 2 * TiB,
 		torrents: []qbittorrent.Torrent{
-			{Hash: "old", Name: "old", Category: "swarmfolio", Progress: 1, Size: 10 * GiB, Popularity: 0.5, SeedingTime: 8 * 24 * time.Hour, AddedOn: now.Add(-8 * 24 * time.Hour), LastActivity: now.Add(-8 * 24 * time.Hour)},
+			{Hash: "broken", Name: "broken", SavePath: "/data", Files: []string{"broken"}, Category: "swarmfolio", Progress: 1, Size: 10 * GiB, Popularity: 0.5, State: "error", AddedOn: now.Add(-8 * 24 * time.Hour), LastActivity: now.Add(-8 * 24 * time.Hour)},
+			{Hash: "idle-seed", Name: "idle-seed", Category: "swarmfolio", Progress: 1, Size: 10 * GiB, Popularity: 0.5, State: "stalledUP", AddedOn: now.Add(-30 * 24 * time.Hour), LastActivity: now.Add(-30 * 24 * time.Hour)},
 		},
 	}
 	mt := &fakeMTeam{
@@ -103,7 +118,7 @@ func TestPlanIsReadOnlyAndSkipsDownloadQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(qb.deleted) != 0 || len(qb.added) != 0 || len(mt.downloads) != 0 || mt.incompleteHit != 0 {
+	if len(qb.deleted) != 0 || len(qb.added) != 0 || qb.parsed != 0 || len(mt.downloads) != 0 || mt.incompleteHit != 0 {
 		t.Fatalf("plan mutated or called unexpected APIs: deleted=%v added=%v downloads=%v incomplete=%d", qb.deleted, qb.added, mt.downloads, mt.incompleteHit)
 	}
 	if len(report.Cleanups) != 1 || len(report.Additions) != 1 || report.Additions[0].Applied {
@@ -118,10 +133,10 @@ func TestApplyExecutesCleanupAndSkipsDailyLimitWithoutEvictingSeeds(t *testing.T
 		freeSpace: 1*TiB + 17*GiB, // -7 GiB outstanding = 1 TiB + 10 GiB; +10 GiB cleanup = 1 TiB + 20 GiB projected.
 		torrents: []qbittorrent.Torrent{
 			// Incomplete torrent that is no longer free -> Stage 1 cleanup (+10 GiB).
-			{Hash: "expired", Name: "expired", Category: "swarmfolio", Progress: 0.3, Size: 10 * GiB, AmountLeft: 7 * GiB, Availability: 2, State: "downloading", Comment: "50", AddedOn: now.Add(-10 * time.Minute), LastActivity: now},
+			{Hash: "expired", Name: "expired", SavePath: "/data", Files: []string{"expired"}, Category: "swarmfolio", Progress: 0.3, Size: 10 * GiB, AmountLeft: 7 * GiB, Availability: 2, State: "downloading", Comment: "50", AddedOn: now.Add(-10 * time.Minute), LastActivity: now},
 			// Healthy 7d+ seeds must never be evicted to make room for additions.
-			{Hash: "seed1", Name: "seed1", Category: "swarmfolio", Progress: 1, Size: 20 * GiB, Popularity: 1.5, SeedingTime: 9 * 24 * time.Hour, AddedOn: now.Add(-9 * 24 * time.Hour), LastActivity: now},
-			{Hash: "seed2", Name: "seed2", Category: "swarmfolio", Progress: 1, Size: 20 * GiB, Popularity: 2.5, SeedingTime: 9 * 24 * time.Hour, AddedOn: now.Add(-9 * 24 * time.Hour), LastActivity: now},
+			{Hash: "seed1", Name: "seed1", SavePath: "/data", Files: []string{"seed1"}, Category: "swarmfolio", Progress: 1, Size: 20 * GiB, Popularity: 1.5, SeedingTime: 9 * 24 * time.Hour, AddedOn: now.Add(-9 * 24 * time.Hour), LastActivity: now},
+			{Hash: "seed2", Name: "seed2", SavePath: "/data", Files: []string{"seed2"}, Category: "swarmfolio", Progress: 1, Size: 20 * GiB, Popularity: 2.5, SeedingTime: 9 * 24 * time.Hour, AddedOn: now.Add(-9 * 24 * time.Hour), LastActivity: now},
 		},
 	}
 	mt := &fakeMTeam{
@@ -211,9 +226,9 @@ func TestSkipsDuplicateInfoHashAndAbnormalOnlyIncompleteCall(t *testing.T) {
 		preallocateAll: true,
 		torrents: []qbittorrent.Torrent{
 			// Manual torrent in another category with no M-Team comment: matches by info_hash!
-			{Hash: hex.EncodeToString(dupHash[:]), Name: "manual", Category: "movies", Progress: 1, Size: 10 * GiB, AddedOn: now.Add(-time.Hour), LastActivity: now},
+			{Hash: hex.EncodeToString(dupHash[:]), Name: "manual", SavePath: "/data", Files: []string{"manual"}, Category: "movies", Progress: 1, Size: 10 * GiB, AddedOn: now.Add(-time.Hour), LastActivity: now},
 			// Incomplete managed torrent in hard error state: must NOT trigger MTeam.Incomplete().
-			{Hash: "broken", Name: "broken", Category: "swarmfolio", Progress: 0.2, Size: 5 * GiB, State: "error", AddedOn: now.Add(-time.Minute), LastActivity: now},
+			{Hash: "broken", Name: "broken", SavePath: "/data", Files: []string{"broken"}, Category: "swarmfolio", Progress: 0.2, Size: 5 * GiB, State: "error", AddedOn: now.Add(-time.Minute), LastActivity: now},
 		},
 	}
 	mt := &fakeMTeam{
@@ -236,6 +251,9 @@ func TestSkipsDuplicateInfoHashAndAbnormalOnlyIncompleteCall(t *testing.T) {
 	}
 	if len(report.SkippedCandidates) != 1 || report.SkippedCandidates[0].CandidateID != 300 {
 		t.Fatalf("SkippedCandidates = %#v, want [300]", report.SkippedCandidates)
+	}
+	if qb.parsed != 1 {
+		t.Fatalf("parse count = %d, want 1", qb.parsed)
 	}
 	if len(qb.added) != 1 || qb.added[0] != "301.torrent" {
 		t.Fatalf("added = %v, want [301.torrent]", qb.added)
@@ -270,5 +288,58 @@ func TestDownloadRefusedBudgetCapsAtThree(t *testing.T) {
 	}
 	if len(report.SkippedCandidates) != 3 || report.Error == "" {
 		t.Fatalf("report = %#v", report)
+	}
+}
+
+func TestApplySkipsFileConflictsOnlyOnAdd(t *testing.T) {
+	t.Parallel()
+	qb := &fakeQB{
+		freeSpace: 2 * TiB,
+		torrents: []qbittorrent.Torrent{
+			{Hash: "old", Category: "swarmfolio", State: "error", SavePath: "/data", Files: []string{"show/a"}},
+			{Hash: "other", Category: "movies", Progress: 1, SavePath: "/data/show", Files: []string{"a"}},
+		},
+		files: [][]string{{"show/b", "show/a"}, {"show/b"}, {"show/b"}, {"show/c"}},
+	}
+	mt := &fakeMTeam{downloadMeta: make(map[int64][]byte)}
+	for id := int64(1); id <= 4; id++ {
+		mt.candidates = append(mt.candidates, mteam.Torrent{ID: id, Size: 2 * GiB, Free: true, Seeders: 1, Leechers: 10 - id, UploadMultiplier: 1})
+		mt.downloadMeta[id] = []byte(fmt.Sprintf("d4:infod6:lengthi1e4:name1:%dee", id))
+	}
+	cfg := testSettings(t)
+	cfg.Strategy.Add.MaxDownloading = 2
+	report, err := (Runner{Config: cfg, QBittorrent: qb, MTeam: mt}).Execute(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qb.deleted) != 1 || !slices.Equal(qb.deleted[0], []string{"old"}) {
+		t.Fatalf("cleanup = %v", qb.deleted)
+	}
+	if !slices.Equal(qb.added, []string{"2.torrent", "4.torrent"}) || report.ProjectedAvailableBytes != 2*TiB-4*GiB {
+		t.Fatalf("added = %v, projected = %d", qb.added, report.ProjectedAvailableBytes)
+	}
+	if len(report.SkippedCandidates) != 2 || !strings.Contains(report.SkippedCandidates[0].Reason, "/data/show/a") || !strings.Contains(report.SkippedCandidates[1].Reason, "/data/show/b") {
+		t.Fatalf("skipped = %#v", report.SkippedCandidates)
+	}
+}
+
+func TestMissingFileListStopsOnlyAdditions(t *testing.T) {
+	t.Parallel()
+	qb := &fakeQB{
+		freeSpace: 2 * TiB,
+		torrents: []qbittorrent.Torrent{
+			{Hash: "broken", State: "error", Category: "swarmfolio", SavePath: "/data", Files: []string{"old"}},
+			{Hash: "pending", State: "metaDL", SavePath: "/data"},
+		},
+	}
+	mt := &fakeMTeam{candidates: []mteam.Torrent{
+		{ID: 10, Size: 2 * GiB, Free: true, Seeders: 1, Leechers: 10, UploadMultiplier: 1},
+	}}
+	_, err := (Runner{Config: testSettings(t), QBittorrent: qb, MTeam: mt}).Execute(t.Context(), true)
+	if err == nil || !strings.Contains(err.Error(), "pending") {
+		t.Fatalf("expected missing file list error, got %v", err)
+	}
+	if len(qb.deleted) != 1 || !slices.Equal(qb.deleted[0], []string{"broken"}) || len(mt.downloads) != 0 {
+		t.Fatalf("deleted = %v, downloads = %v", qb.deleted, mt.downloads)
 	}
 }

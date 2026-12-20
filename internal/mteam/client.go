@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	defaultBaseURL   = "https://api.m-team.cc"
-	maxResponseBytes = 16 << 20
-	offerPageSize    = 200
+	defaultBaseURL     = "https://api.m-team.cc"
+	maxResponseBytes   = 16 << 20
+	offerPageSize      = 200
+	apiCodeRateLimited = 4
 )
 
 // ErrTorrentDownloadLimit means M-Team rejected a metainfo download because
@@ -51,14 +52,14 @@ type Config struct {
 // Torrent is an M-Team torrent with its three-layer promotion resolved at the
 // moment it was observed.
 type Torrent struct {
-	ID               int64
-	Name             string
-	Size             int64
-	Seeders          int64
-	Leechers         int64
-	Free             bool
-	UploadMultiplier int       // 2 when a 2x upload bonus is active, else 1.
-	FreeUntil        time.Time // Zero means open-ended (permanent) when Free is true.
+	ID               int64     `json:"id"`
+	Name             string    `json:"name"`
+	Size             int64     `json:"size"`
+	Seeders          int64     `json:"seeders"`
+	Leechers         int64     `json:"leechers"`
+	Free             bool      `json:"free"`
+	UploadMultiplier int       `json:"upload_multiplier"`   // 2 when a 2x upload bonus is active, else 1.
+	FreeUntil        time.Time `json:"free_until,omitzero"` // Zero means open-ended (permanent) when Free is true.
 }
 
 // Client talks to the M-Team HTTP API.
@@ -453,7 +454,15 @@ func (c *Client) memberID(ctx context.Context) (int64, error) {
 }
 
 func (c *Client) postRetry(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
-	const maxAttempts = 3
+	return c.postRetryWithType(ctx, endpoint, "application/json", body)
+}
+
+func (c *Client) postFormRetry(ctx context.Context, endpoint string, form url.Values) ([]byte, error) {
+	return c.postRetryWithType(ctx, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()))
+}
+
+func (c *Client) postRetryWithType(ctx context.Context, endpoint, contentType string, body []byte) ([]byte, error) {
+	const maxAttempts = 5
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -462,26 +471,32 @@ func (c *Client) postRetry(ctx context.Context, endpoint string, body []byte) ([
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 		resp, err := c.noRedirectHTTP.Do(req)
 		retry := false
 		if err == nil {
 			var payload []byte
 			payload, err = readResponse(resp)
 			if err == nil {
-				return payload, nil
-			}
-			switch resp.StatusCode {
-			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				if err = rateLimitError(payload); err == nil {
+					return payload, nil
+				}
 				retry = true
+			} else {
+				switch resp.StatusCode {
+				case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+					retry = true
+				}
 			}
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		var netErr net.Error
-		if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-			retry = errors.As(err, &netErr) && netErr.Timeout()
+		if !retry {
+			var netErr net.Error
+			if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+				retry = errors.As(err, &netErr) && netErr.Timeout()
+			}
 		}
 		if !retry {
 			return nil, err
@@ -489,7 +504,7 @@ func (c *Client) postRetry(ctx context.Context, endpoint string, body []byte) ([
 		if attempt == maxAttempts {
 			return nil, fmt.Errorf("after %d attempts: %w", attempt, err)
 		}
-		timer := time.NewTimer(time.Duration(attempt) * time.Second)
+		timer := time.NewTimer(time.Second << (attempt - 1))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -663,6 +678,18 @@ func readResponse(resp *http.Response) ([]byte, error) {
 		return nil, fmt.Errorf("HTTP %s", resp.Status)
 	}
 	return data, nil
+}
+
+func rateLimitError(payload []byte) error {
+	var env envelope
+	if json.Unmarshal(payload, &env) != nil {
+		return nil
+	}
+	code, err := parseCode(env.Code)
+	if err != nil || code != apiCodeRateLimited {
+		return nil
+	}
+	return fmt.Errorf("API error %d: %s", code, env.Message)
 }
 
 func decodeEnvelope(payload []byte, out any) error {

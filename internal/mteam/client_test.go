@@ -292,6 +292,71 @@ func TestSearchRetriesTransientGatewayError(t *testing.T) {
 	})
 }
 
+func TestPostRetryRateLimit(t *testing.T) {
+	t.Run("retries M-Team API code 4 until success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				body := `{"code":0,"data":{"totalPages":1,"data":[]}}`
+				if calls <= 2 {
+					body = `{"code":"4","message":"請求過於頻繁","data":null}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			_, _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).SearchRaw(context.Background(), KeywordSearchOptions{Keyword: "test"})
+			if err != nil || calls != 3 {
+				t.Fatalf("err=%v calls=%d, want nil and 3", err, calls)
+			}
+		})
+	})
+
+	t.Run("retries HTTP 429 until success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("rate limited")), Request: req}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":{"totalPages":1,"data":[]}}`)), Request: req}, nil
+			})
+			_, _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).SearchRaw(context.Background(), KeywordSearchOptions{Keyword: "test"})
+			if err != nil || calls != 2 {
+				t.Fatalf("err=%v calls=%d, want nil and 2", err, calls)
+			}
+		})
+	})
+
+	t.Run("does not retry non-rate-limit API error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":"1","message":"forbidden","data":null}`)), Request: req}, nil
+			})
+			_, _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).SearchRaw(context.Background(), KeywordSearchOptions{Keyword: "test"})
+			if err == nil || !strings.Contains(err.Error(), "API error 1") || calls != 1 {
+				t.Fatalf("err=%v calls=%d, want API error 1 on 1 call", err, calls)
+			}
+		})
+	})
+
+	t.Run("fails after max attempts on persistent rate limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":4,"message":"請求過於頻繁","data":null}`)), Request: req}, nil
+			})
+			_, _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).SearchRaw(context.Background(), KeywordSearchOptions{Keyword: "test"})
+			if err == nil || !strings.Contains(err.Error(), "after 5 attempts") || !strings.Contains(err.Error(), "API error 4") || calls != 5 {
+				t.Fatalf("err=%v calls=%d, want after 5 attempts API error 4", err, calls)
+			}
+		})
+	})
+}
+
 func newTestClient(t *testing.T, baseURL string, cfg Config) *Client {
 	t.Helper()
 	cfg.BaseURL = baseURL

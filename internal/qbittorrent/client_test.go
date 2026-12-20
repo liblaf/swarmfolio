@@ -24,15 +24,15 @@ func TestAPIKeyTorrents(t *testing.T) {
 		if got, want := request.Header.Get("Authorization"), "Bearer "+testAPIKey; got != want {
 			t.Errorf("Authorization = %q, want %q", got, want)
 		}
-		if request.URL.Path != "/api/v2/torrents/info" {
+		if request.URL.Path != "/api/v2/torrents/info" || request.URL.Query().Get("includeFiles") != "true" {
 			t.Fatalf("unexpected path %s", request.URL.Path)
 		}
-		_, _ = io.WriteString(writer, `[{"hash":"abc","name":"Example","size":42,"downloaded":77,"uploaded":123,"amount_left":456,"progress":0.5,"ratio":1.2,"popularity":3.5,"availability":2.25,"seeding_time":61,"time_active":70,"added_on":100,"completion_on":200,"last_activity":300,"eta":400,"state":"downloading","dlspeed":2,"upspeed":3,"save_path":"/data","category":"swarmfolio","comment":"1303060","auto_tmm":true}]`)
+		_, _ = io.WriteString(writer, `[{"hash":"abc","name":"Example","size":42,"downloaded":77,"uploaded":123,"amount_left":456,"progress":0.5,"ratio":1.2,"popularity":3.5,"availability":2.25,"seeding_time":61,"time_active":70,"added_on":100,"completion_on":200,"last_activity":300,"eta":400,"state":"downloading","dlspeed":2,"upspeed":3,"save_path":"/data","download_path":"/temp","files":[{"name":"dir/movie.mkv"}],"category":"swarmfolio","comment":"1303060","auto_tmm":true}]`)
 	}))
 	defer server.Close()
 
 	client := newTestClient(t, server.URL)
-	torrents, err := client.Torrents(context.Background())
+	torrents, err := client.Torrents(context.Background(), true)
 	if err != nil {
 		t.Fatalf("Torrents: %v", err)
 	}
@@ -42,6 +42,9 @@ func TestAPIKeyTorrents(t *testing.T) {
 	torrent := torrents[0]
 	if torrent.Popularity != 3.5 || torrent.Availability != 2.25 || torrent.Comment != "1303060" {
 		t.Fatalf("torrent fields = %#v", torrent)
+	}
+	if torrent.SavePath != "/data" || torrent.DownloadPath != "/temp" || len(torrent.Files) != 1 || torrent.Files[0] != "dir/movie.mkv" {
+		t.Errorf("torrent paths = %#v", torrent)
 	}
 	if torrent.SeedingTime != 61*time.Second || torrent.ETASeconds != 400 {
 		t.Errorf("durations = %s, %ds", torrent.SeedingTime, torrent.ETASeconds)
@@ -93,7 +96,7 @@ func TestRequestWithoutAPIKeyOmitsAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, err := client.Torrents(context.Background()); err != nil {
+	if _, err := client.Torrents(context.Background(), false); err != nil {
 		t.Fatalf("Torrents: %v", err)
 	}
 }
@@ -115,7 +118,7 @@ func TestRejectsRedirectsWithoutChangingInjectedClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Torrents(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+	if _, err := client.Torrents(context.Background(), false); err == nil || !strings.Contains(err.Error(), "HTTP 302") {
 		t.Fatalf("Torrents redirect error = %v", err)
 	}
 	if redirected {
@@ -123,11 +126,13 @@ func TestRejectsRedirectsWithoutChangingInjectedClient(t *testing.T) {
 	}
 }
 
-func TestCategoryExistsAndFreeSpace(t *testing.T) {
+func TestStorageAndFreeSpace(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/api/v2/torrents/categories":
-			_, _ = io.WriteString(writer, `{"swarmfolio":{"savePath":""}}`)
+			_, _ = io.WriteString(writer, `{"swarmfolio":{"savePath":".swarmfolio"},"Media":{"savePath":"/other","download_path":"/temp/swarmfolio"},"Media/TV":{"savePath":""}}`)
+		case "/api/v2/app/preferences":
+			_, _ = io.WriteString(writer, `{"preallocate_all":true,"save_path":"/data","temp_path_enabled":true,"temp_path":"/temp"}`)
 		case "/api/v2/sync/maindata":
 			_, _ = io.WriteString(writer, `{"server_state":{"free_space_on_disk":987654321}}`)
 		default:
@@ -137,11 +142,23 @@ func TestCategoryExistsAndFreeSpace(t *testing.T) {
 	defer server.Close()
 
 	client := newTestClient(t, server.URL)
-	if err := client.CategoryExists(context.Background(), "swarmfolio"); err != nil {
-		t.Fatalf("CategoryExists: %v", err)
+	storage, err := client.Storage(t.Context(), "swarmfolio", "")
+	if err != nil || !storage.PreallocateAll || storage.SavePath != "/data/.swarmfolio" || storage.DownloadPath != "/temp/swarmfolio" {
+		t.Fatalf("Storage = %#v, %v", storage, err)
 	}
-	if err := client.CategoryExists(context.Background(), "missing"); err == nil {
-		t.Fatal("CategoryExists succeeded for missing category")
+	tv, err := client.Storage(t.Context(), "Media/TV", "")
+	if err != nil || tv.SavePath != "/other/TV" || tv.DownloadPath != storage.DownloadPath {
+		t.Fatalf("inherited storage = %#v, %v", tv, err)
+	}
+	paths := make(PathIndex)
+	if conflict := paths.Reserve(storage, []string{"show/episode"}, "first"); conflict != "" {
+		t.Fatal(conflict)
+	}
+	if conflict := paths.Reserve(tv, []string{"show/episode"}, "second"); !strings.Contains(conflict, "/temp/swarmfolio/show/episode") {
+		t.Fatalf("expected shared download path conflict, got %q", conflict)
+	}
+	if _, err := client.Storage(t.Context(), "missing", ""); err == nil {
+		t.Fatal("Storage succeeded for missing category")
 	}
 	freeSpace, err := client.FreeSpace(context.Background())
 	if err != nil || freeSpace != 987654321 {
@@ -149,19 +166,37 @@ func TestCategoryExistsAndFreeSpace(t *testing.T) {
 	}
 }
 
-func TestPreallocateAll(t *testing.T) {
+func TestContentLayoutConflicts(t *testing.T) {
+	for _, test := range []struct{ layout, parsed, existing string }{
+		{"Original", "dir/file", "dir/file"},
+		{"NoSubfolder", "dir/file", "file"},
+		{"Subfolder", "archive.tar.gz", "archive/archive.tar.gz"},
+		{"Subfolder", "movie.2026.mkv", "movie.2026/movie.2026.mkv"},
+	} {
+		paths, err := NewPathIndex([]Torrent{{Hash: "old", SavePath: "/other", DownloadPath: "/data", Files: []string{test.existing}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		storage := Storage{SavePath: "/data", layout: test.layout}
+		if conflict := paths.Reserve(storage, []string{test.parsed}, "new"); !strings.Contains(conflict, "/data/"+test.existing) {
+			t.Errorf("%s %q: unexpected conflict %q", test.layout, test.parsed, conflict)
+		}
+	}
+}
+
+func TestUncategorizedStorage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/api/v2/app/preferences" {
 			writer.WriteHeader(http.StatusNotFound)
 			return
 		}
-		_, _ = io.WriteString(writer, `{"preallocate_all":true}`)
+		_, _ = io.WriteString(writer, `{"preallocate_all":true,"save_path":"/default","temp_path":"/temp"}`)
 	}))
 	defer server.Close()
 
-	prealloc, err := newTestClient(t, server.URL).PreallocateAll(context.Background())
-	if err != nil || !prealloc {
-		t.Fatalf("PreallocateAll = (%v, %v), want (true, nil)", prealloc, err)
+	storage, err := newTestClient(t, server.URL).Storage(t.Context(), "", "/custom")
+	if err != nil || !storage.PreallocateAll || storage.SavePath != "/custom" || storage.DownloadPath != "" {
+		t.Fatalf("Storage = %#v, %v", storage, err)
 	}
 }
 
@@ -269,7 +304,7 @@ func TestTorrentsRejectsIncompleteSchema(t *testing.T) {
 				_, _ = io.WriteString(w, body)
 			}))
 			defer server.Close()
-			if _, err := newTestClient(t, server.URL).Torrents(context.Background()); err == nil {
+			if _, err := newTestClient(t, server.URL).Torrents(context.Background(), false); err == nil {
 				t.Fatalf("Torrents succeeded for %s", name)
 			}
 		})
@@ -292,6 +327,48 @@ func TestMutationsRejectBroadOrEmptyTargets(t *testing.T) {
 		if err := client.Delete(context.Background(), hashes, true); err == nil {
 			t.Fatalf("Delete(%v) succeeded", hashes)
 		}
+	}
+}
+
+func TestCategoriesCreateAndAddOptions(t *testing.T) {
+	t.Parallel()
+	var addForm url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/api/v2/torrents/categories":
+			_, _ = io.WriteString(writer, `{"swarmfolio":{"savePath":"/data/sf"},"Anime":{"savePath":"/data/anime"}}`)
+		case "/api/v2/torrents/add":
+			if err := request.ParseMultipartForm(1 << 20); err != nil {
+				t.Fatal(err)
+			}
+			addForm = request.MultipartForm.Value
+			_, _ = io.WriteString(writer, "Ok.")
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+	cats, err := client.Categories(context.Background())
+	if err != nil {
+		t.Fatalf("Categories: %v", err)
+	}
+	if len(cats) != 2 || cats["Anime"].SavePath != "/data/anime" || cats["swarmfolio"].SavePath != "/data/sf" {
+		t.Fatalf("categories = %#v", cats)
+	}
+	if err := client.Add(context.Background(), AddRequest{
+		Metainfo:     []byte("d4:infod4:name1:xee"),
+		MetainfoName: "1.torrent",
+		Category:     "Movie",
+		SavePath:     "/custom",
+		AutoTMM:      false,
+		Stopped:      true,
+	}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if addForm.Get("savepath") != "/custom" || addForm.Get("autoTMM") != "false" || addForm.Get("stopped") != "true" {
+		t.Fatalf("addForm = %v", addForm)
 	}
 }
 

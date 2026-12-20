@@ -27,6 +27,13 @@ type InfoHashes struct {
 	V2 string
 }
 
+// ExtractInfoHashes validates metainfo and computes its BitTorrent v1/v2 info
+// hashes without modifying the metainfo bytes.
+func ExtractInfoHashes(metainfo []byte) (InfoHashes, error) {
+	_, hashes, err := parseTopLevelBencode(metainfo)
+	return hashes, err
+}
+
 // SetTorrentComment returns a copy of metainfo with its top-level "comment"
 // set to comment (and any "comment.utf-8" removed), alongside the torrent's
 // info hashes. All other top-level entries—including the "info" dictionary—are
@@ -35,6 +42,35 @@ func SetTorrentComment(metainfo []byte, comment string) ([]byte, InfoHashes, err
 	if comment == "" {
 		return nil, InfoHashes{}, errors.New("torrent comment cannot be empty")
 	}
+	parsed, hashes, err := parseTopLevelBencode(metainfo)
+	if err != nil {
+		return nil, InfoHashes{}, err
+	}
+
+	entries := make([]bencodeEntry, 0, len(parsed)+1)
+	for _, entry := range parsed {
+		if entry.key != "comment" && entry.key != "comment.utf-8" {
+			entries = append(entries, entry)
+		}
+	}
+
+	commentEntry := fmt.Sprintf("7:comment%d:%s", len(comment), comment)
+	entries = append(entries, bencodeEntry{key: "comment", raw: []byte(commentEntry)})
+	slices.SortStableFunc(entries, func(a, b bencodeEntry) int {
+		return strings.Compare(a.key, b.key)
+	})
+
+	var out bytes.Buffer
+	out.Grow(len(metainfo) + len(commentEntry))
+	out.WriteByte('d')
+	for _, entry := range entries {
+		out.Write(entry.raw)
+	}
+	out.WriteByte('e')
+	return out.Bytes(), hashes, nil
+}
+
+func parseTopLevelBencode(metainfo []byte) ([]bencodeEntry, InfoHashes, error) {
 	if len(metainfo) < 2 || metainfo[0] != 'd' {
 		return nil, InfoHashes{}, errors.New("torrent metainfo must be a bencoded dictionary")
 	}
@@ -63,9 +99,7 @@ func SetTorrentComment(metainfo []byte, comment string) ([]byte, InfoHashes, err
 			}
 			infoRaw = metainfo[next:end]
 		}
-		if key != "comment" && key != "comment.utf-8" {
-			entries = append(entries, bencodeEntry{key: key, raw: metainfo[start:end]})
-		}
+		entries = append(entries, bencodeEntry{key: key, raw: metainfo[start:end]})
 		pos = end
 	}
 	if pos != len(metainfo)-1 || metainfo[pos] != 'e' {
@@ -81,21 +115,7 @@ func SetTorrentComment(metainfo []byte, comment string) ([]byte, InfoHashes, err
 		V1: hex.EncodeToString(v1[:]),
 		V2: hex.EncodeToString(v2[:20]),
 	}
-
-	commentEntry := fmt.Sprintf("7:comment%d:%s", len(comment), comment)
-	entries = append(entries, bencodeEntry{key: "comment", raw: []byte(commentEntry)})
-	slices.SortStableFunc(entries, func(a, b bencodeEntry) int {
-		return strings.Compare(a.key, b.key)
-	})
-
-	var out bytes.Buffer
-	out.Grow(len(metainfo) + len(commentEntry))
-	out.WriteByte('d')
-	for _, entry := range entries {
-		out.Write(entry.raw)
-	}
-	out.WriteByte('e')
-	return out.Bytes(), hashes, nil
+	return entries, hashes, nil
 }
 
 func skipBencodeValue(data []byte, pos, depth int) (int, error) {

@@ -2,21 +2,19 @@ package cli
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/liblaf/swarmfolio/internal/app"
 )
 
-func TestPlanAndRunJSONEndToEnd(t *testing.T) {
+func TestSyncDryRunAndCompletionEndToEnd(t *testing.T) {
 	t.Parallel()
 	var added int
 	qbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,19 +58,16 @@ func TestPlanAndRunJSONEndToEnd(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	cmd := New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "plan", "--json"})
+	cmd.SetArgs([]string{"--config", cfgPath, "sync", "--dry-run"})
 	if err := cmd.Execute(); err != nil {
-		t.Fatalf("plan failed: %v (stderr=%s)", err, stderr.String())
+		t.Fatalf("sync --dry-run failed: %v (stderr=%s)", err, stderr.String())
 	}
-	var report app.Report
-	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
-		t.Fatalf("decode report: %v\n%s", err, stdout.String())
-	}
-	if report.Mode != "plan" || len(report.Additions) != 1 || report.Additions[0].CandidateID != 77 || added != 0 {
-		t.Fatalf("report = %#v, added = %d", report, added)
+	out := stdout.String()
+	if !strings.Contains(out, "Mode: plan") || !strings.Contains(out, "Planned add: Hot.Release [M-Team 77") || added != 0 {
+		t.Fatalf("stdout = %q, added = %d", out, added)
 	}
 
-	// Text mode error before planning must not duplicate the error on stdout.
+	// Early error before planning must not duplicate the error on stdout.
 	badCfg := filepath.Join(t.TempDir(), "bad.toml")
 	if err := os.WriteFile(badCfg, []byte("[mteam]\napi-key = \"secret\"\nbase-url = \""+mtServer.URL+"\"\n[qbittorrent]\nbase-url = \""+qbServer.URL+"\"\ncategory = \"missing\"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -80,81 +75,22 @@ func TestPlanAndRunJSONEndToEnd(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", badCfg, "plan"})
+	cmd.SetArgs([]string{"--config", badCfg, "sync", "--dry-run"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `category "missing"`) {
 		t.Fatalf("expected missing category error, got %v", err)
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("expected empty stdout on early text error, got %q", stdout.String())
 	}
-}
 
-func TestConfigInitAndSystemdPrint(t *testing.T) {
-	t.Parallel()
-	cfgPath := filepath.Join(t.TempDir(), "swarmfolio", "config.toml")
-	var stdout, stderr bytes.Buffer
-	cmd := New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "config", "init"})
-	if err := cmd.Execute(); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(stdout.String(), cfgPath) {
-		t.Fatalf("stdout = %q", stdout.String())
-	}
-	if runtime.GOOS == "linux" {
+	// Cobra built-in completions work for all four shells.
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
 		stdout.Reset()
 		cmd = New(&stdout, &stderr)
-		cmd.SetArgs([]string{"systemd", "print", "timer"})
-		if err := cmd.Execute(); err != nil {
-			t.Fatal(err)
+		cmd.SetArgs([]string{"completion", shell})
+		if err := cmd.Execute(); err != nil || !strings.Contains(stdout.String(), "swarmfolio") {
+			t.Fatalf("completion %s: err=%v len=%d", shell, err, stdout.Len())
 		}
-		if !strings.Contains(stdout.String(), "OnUnitActiveSec=5m") {
-			t.Fatalf("timer = %q", stdout.String())
-		}
-		stdout.Reset()
-		cmd = New(&stdout, &stderr)
-		cmd.SetArgs([]string{"systemd", "print", "invalid"})
-		if err := cmd.Execute(); err == nil {
-			t.Fatal("expected error for invalid systemd unit")
-		}
-	}
-
-	// config path, config init --force, and completion fish.
-	stdout.Reset()
-	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "config", "path"})
-	if err := cmd.Execute(); err != nil || strings.TrimSpace(stdout.String()) != cfgPath {
-		t.Fatalf("config path: stdout=%q err=%v", stdout.String(), err)
-	}
-	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "config", "init"})
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected config init without --force to fail on existing file")
-	}
-	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "config", "init", "--force"})
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(cfgPath, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("config init --force: %v", err)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(cfgPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("config mode after --force = %04o, want 0600", got)
-		}
-	}
-	stdout.Reset()
-	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"completion", "fish"})
-	if err := cmd.Execute(); err != nil || !strings.Contains(stdout.String(), "swarmfolio") {
-		t.Fatalf("completion fish: err=%v len=%d", err, stdout.Len())
 	}
 }
 

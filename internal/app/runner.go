@@ -18,10 +18,10 @@ import (
 const maxRefusedDownloads = 3
 
 type QBittorrent interface {
-	Torrents(context.Context) ([]qbittorrent.Torrent, error)
-	CategoryExists(context.Context, string) error
+	Torrents(context.Context, bool) ([]qbittorrent.Torrent, error)
+	Storage(context.Context, string, string) (qbittorrent.Storage, error)
 	FreeSpace(context.Context) (int64, error)
-	PreallocateAll(context.Context) (bool, error)
+	ParseMetadata(context.Context, []byte) ([]string, error)
 	Add(context.Context, qbittorrent.AddRequest) error
 	Delete(context.Context, []string, bool) error
 }
@@ -111,20 +111,17 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 		return report, errors.New("app: qBittorrent and M-Team clients are required")
 	}
 
-	if err := r.QBittorrent.CategoryExists(ctx, r.Config.QBittorrent.Category); err != nil {
+	storage, err := r.QBittorrent.Storage(ctx, r.Config.QBittorrent.Category, "")
+	if err != nil {
 		return report, err
 	}
-	torrents, err := r.QBittorrent.Torrents(ctx)
+	torrents, err := r.QBittorrent.Torrents(ctx, apply)
 	if err != nil {
 		return report, fmt.Errorf("list qBittorrent torrents: %w", err)
 	}
 	freeSpace, err := r.QBittorrent.FreeSpace(ctx)
 	if err != nil {
 		return report, fmt.Errorf("read qBittorrent free_space_on_disk: %w", err)
-	}
-	preallocateAll, err := r.QBittorrent.PreallocateAll(ctx)
-	if err != nil {
-		return report, fmt.Errorf("read qBittorrent preallocate_all: %w", err)
 	}
 	report.TorrentCount = len(torrents)
 
@@ -145,8 +142,6 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 			AmountLeft:   t.AmountLeft,
 			Progress:     t.Progress,
 			Popularity:   t.Popularity,
-			Availability: t.Availability,
-			SeedingTime:  t.SeedingTime,
 			AddedAt:      t.AddedOn,
 			LastActivity: t.LastActivity,
 			ETASeconds:   t.ETASeconds,
@@ -169,17 +164,14 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 	stratCfg := strategy.Config{
 		Category:              r.Config.QBittorrent.Category,
 		MinFreeBytes:          r.Config.Strategy.MinFreeBytes,
-		PreallocateAll:        preallocateAll,
+		PreallocateAll:        storage.PreallocateAll,
 		MinSizeBytes:          r.Config.Strategy.Add.MinSizeBytes,
 		MaxSizeBytes:          r.Config.Strategy.Add.MaxSizeBytes,
 		EstimatedDownloadRate: r.Config.Strategy.Add.EstimatedDownloadRate,
 		FreeleechBuffer:       r.Config.Strategy.FreeleechBuffer,
 		MinLeechersPerSeeder:  r.Config.Strategy.Add.MinLeechersPerSeeder,
-		MaxAdditions:          r.Config.Strategy.Add.MaxAdditions,
 		MaxDownloading:        r.Config.Strategy.Add.MaxDownloading,
 		GracePeriod:           r.Config.Strategy.Cleanup.GracePeriod,
-		MinSeedingTime:        r.Config.Strategy.Reclaim.MinSeedingTime,
-		MaxIdle:               r.Config.Strategy.Cleanup.MaxIdle,
 	}
 
 	prep, err := strategy.Prepare(now, freeSpace, stratTorrents, incompleteOffers, stratCfg)
@@ -217,9 +209,16 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 		stratCandidates[i] = toStrategyOffer(c)
 	}
 
+	var paths qbittorrent.PathIndex
 	refused := 0
 	admitErr := prep.Admit(now, stratCandidates, stratCfg, func(item strategy.ScoredOffer) (bool, error) {
 		if apply {
+			if paths == nil {
+				paths, err = qbittorrent.NewPathIndex(torrents)
+				if err != nil {
+					return false, err
+				}
+			}
 			data, err := r.MTeam.Download(ctx, item.Offer.ID)
 			if err != nil {
 				var dlRefused *mteam.DownloadRefusedError
@@ -242,7 +241,8 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 				}
 			}
 
-			stamped, hashes, err := qbittorrent.SetTorrentComment(data, strconv.FormatInt(item.Offer.ID, 10))
+			id := strconv.FormatInt(item.Offer.ID, 10)
+			stamped, hashes, err := qbittorrent.SetTorrentComment(data, id)
 			if err != nil {
 				return false, fmt.Errorf("stamp comment on M-Team torrent %d: %w", item.Offer.ID, err)
 			}
@@ -253,9 +253,20 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 				})
 				return false, nil
 			}
+			files, err := r.QBittorrent.ParseMetadata(ctx, stamped)
+			if err != nil {
+				return false, fmt.Errorf("parse M-Team torrent %d: %w", item.Offer.ID, err)
+			}
+			if conflict := paths.Reserve(storage, files, "M-Team "+id); conflict != "" {
+				report.SkippedCandidates = append(report.SkippedCandidates, SkippedCandidate{
+					CandidateID: item.Offer.ID,
+					Reason:      conflict,
+				})
+				return false, nil
+			}
 			if err := r.QBittorrent.Add(ctx, qbittorrent.AddRequest{
 				Metainfo:     stamped,
-				MetainfoName: strconv.FormatInt(item.Offer.ID, 10) + ".torrent",
+				MetainfoName: id + ".torrent",
 				Category:     r.Config.QBittorrent.Category,
 				AutoTMM:      true,
 			}); err != nil {

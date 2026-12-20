@@ -1,7 +1,7 @@
 // Package strategy implements Swarmfolio's stateless three-stage brush planner:
-//  1. Cleanup abnormal, timed-out, and 7d-idle torrents.
-//  2. Reclaim managed torrents (by popularity ASC, unbounded) if free space < MinFreeBytes.
-//  3. Filter, rank, and admit up to MaxAdditions free offers while keeping >= MinFreeBytes.
+//  1. Cleanup abnormal and unsafe/stalled incomplete torrents (completed-seed retirement is left to qBittorrent category share limits).
+//  2. Reclaim managed torrents (completed seeds then incomplete downloads, popularity ASC, unbounded) if free space < MinFreeBytes.
+//  3. Filter, rank, and admit free offers up to MaxDownloading concurrent downloads while keeping >= MinFreeBytes.
 package strategy
 
 import (
@@ -42,8 +42,6 @@ type Torrent struct {
 	AmountLeft   int64
 	Progress     float64
 	Popularity   float64
-	Availability float64
-	SeedingTime  time.Duration
 	AddedAt      time.Time
 	LastActivity time.Time
 	ETASeconds   int64
@@ -61,11 +59,8 @@ type Config struct {
 	EstimatedDownloadRate int64 // Bytes per second.
 	FreeleechBuffer       time.Duration
 	MinLeechersPerSeeder  float64
-	MaxAdditions          int
 	MaxDownloading        int
 	GracePeriod           time.Duration
-	MinSeedingTime        time.Duration
-	MaxIdle               time.Duration
 }
 
 // Removal is a managed torrent scheduled for deletion (always with deleteFiles=true).
@@ -171,7 +166,7 @@ func Prepare(now time.Time, freeSpaceOnDisk int64, torrents []Torrent, incomplet
 	if freeSpaceOnDisk < 0 {
 		return Prepared{}, errors.New("strategy: free space cannot be negative")
 	}
-	if cfg.MinFreeBytes < 0 || cfg.MaxAdditions < 0 || cfg.MaxDownloading < 0 {
+	if cfg.MinFreeBytes < 0 || cfg.MaxDownloading < 0 {
 		return Prepared{}, errors.New("strategy: negative limits are invalid")
 	}
 
@@ -194,7 +189,7 @@ func Prepare(now time.Time, freeSpaceOnDisk int64, torrents []Torrent, incomplet
 		RequiredFreeBytes: cfg.MinFreeBytes,
 	}
 
-	// Stage 1: Cleanup abnormal, non-free/over-ETA, and 7d-idle managed torrents.
+	// Stage 1: Cleanup abnormal and unsafe/stalled incomplete managed torrents.
 	projected := available
 	var remaining []Torrent
 	for _, t := range torrents {
@@ -219,24 +214,19 @@ func Prepare(now time.Time, freeSpaceOnDisk int64, torrents []Torrent, incomplet
 		remaining = append(remaining, t)
 	}
 
-	// Partition remaining managed torrents into the 3 eviction tiers:
-	//   tier1: completed & seeded >= MinSeedingTime (7d+)
-	//   tier2: completed & seeded < MinSeedingTime
-	//   tier3: incomplete downloads
-	var tier1, tier2, tier3 []Torrent
+	// Partition remaining managed torrents into the 2 eviction tiers:
+	//   seeds:      completed downloads (Progress >= 1)
+	//   incomplete: incomplete downloads (Progress < 1)
+	var seeds, incomplete []Torrent
 	for _, t := range remaining {
-		switch {
-		case t.Progress >= 1 && t.SeedingTime >= cfg.MinSeedingTime:
-			tier1 = append(tier1, t)
-		case t.Progress >= 1:
-			tier2 = append(tier2, t)
-		default:
-			tier3 = append(tier3, t)
+		if t.Progress >= 1 {
+			seeds = append(seeds, t)
+		} else {
+			incomplete = append(incomplete, t)
 		}
 	}
-	sortByPopularityAsc(tier1)
-	sortByPopularityAsc(tier2)
-	sortByPopularityAsc(tier3)
+	sortByPopularityAsc(seeds)
+	sortByPopularityAsc(incomplete)
 
 	// Stage 2: Reclaim managed torrents until projected >= MinFreeBytes (unbounded).
 	reclaimFrom := func(pool *[]Torrent, reason string) {
@@ -253,23 +243,14 @@ func Prepare(now time.Time, freeSpaceOnDisk int64, torrents []Torrent, incomplet
 			projected += reclaimedBytes(t, cfg.PreallocateAll)
 		}
 	}
-	reclaimFrom(&tier1, "reclaim free space (7d+ seed)")
-	reclaimFrom(&tier2, "reclaim free space (<7d seed)")
-	reclaimFrom(&tier3, "reclaim free space (incomplete)")
+	reclaimFrom(&seeds, "reclaim free space (seed)")
+	reclaimFrom(&incomplete, "reclaim free space (incomplete)")
 
 	if projected < cfg.MinFreeBytes {
 		return Prepared{}, fmt.Errorf("cannot restore %d bytes of free space even after deleting all managed torrents (projected available %d bytes)", cfg.MinFreeBytes, projected)
 	}
 
-	additionLimit := cfg.MaxAdditions
-	if cfg.MaxDownloading > 0 {
-		slots := max(0, cfg.MaxDownloading-len(tier3))
-		if slots < additionLimit {
-			additionLimit = slots
-		}
-	}
-
-	out.AdditionLimit = additionLimit
+	out.AdditionLimit = max(0, cfg.MaxDownloading-len(incomplete))
 	out.ProjectedAvail = projected
 	out.existingIDs = existingIDs
 	return out, nil
@@ -293,8 +274,14 @@ func cleanupReason(now time.Time, t Torrent, incompleteOffers map[int64]Offer, c
 	if IsAbnormalState(t.State) {
 		return "abnormal state: " + t.State, true, nil
 	}
-	state := strings.ToLower(t.State)
+	if t.Progress >= 1 {
+		return "", false, nil
+	}
+	if t.MTeamID <= 0 {
+		return "", false, fmt.Errorf("strategy: managed incomplete torrent %q (%s) has no M-Team ID in comment", t.Name, t.Hash)
+	}
 
+	state := strings.ToLower(t.State)
 	var age time.Duration
 	if !t.AddedAt.IsZero() {
 		age = nonNegativeDuration(now.Sub(t.AddedAt))
@@ -308,50 +295,31 @@ func cleanupReason(now time.Time, t Torrent, incompleteOffers map[int64]Offer, c
 		idle = nonNegativeDuration(now.Sub(lastActivity))
 	}
 
-	if t.Progress < 1 {
-		if t.MTeamID <= 0 {
-			return "", false, fmt.Errorf("strategy: managed incomplete torrent %q (%s) has no M-Team ID in comment", t.Name, t.Hash)
+	if offer, ok := incompleteOffers[t.MTeamID]; ok {
+		if !offer.Free {
+			return "no longer free", true, nil
 		}
-		if offer, ok := incompleteOffers[t.MTeamID]; ok {
-			if !offer.Free {
-				return "no longer free", true, nil
+		if !offer.FreeUntil.IsZero() {
+			remaining := offer.FreeUntil.Sub(now) - cfg.FreeleechBuffer
+			if remaining < 0 {
+				return "freeleech buffer exceeded", true, nil
 			}
-			if !offer.FreeUntil.IsZero() {
-				remaining := offer.FreeUntil.Sub(now) - cfg.FreeleechBuffer
-				if remaining < 0 {
-					return "freeleech buffer exceeded", true, nil
-				}
-				if age >= cfg.GracePeriod && !checkingState(state) {
-					if qbittorrent.IsInfiniteETA(t.ETASeconds) {
-						if idle >= cfg.GracePeriod {
-							return "infinite eta on timed freeleech", true, nil
-						}
-					} else if float64(t.ETASeconds) > remaining.Seconds() {
-						return "eta exceeds freeleech", true, nil
+			if age >= cfg.GracePeriod && !checkingState(state) {
+				if qbittorrent.IsInfiniteETA(t.ETASeconds) {
+					if idle >= cfg.GracePeriod {
+						return "infinite eta on timed freeleech", true, nil
 					}
+				} else if float64(t.ETASeconds) > remaining.Seconds() {
+					return "eta exceeds freeleech", true, nil
 				}
 			}
-		} else if age >= cfg.GracePeriod {
-			return "missing from M-Team incomplete list", true, nil
 		}
-
-		if age >= cfg.GracePeriod {
-			if state == "stoppeddl" || state == "pauseddl" {
-				return "stopped download", true, nil
-			}
-			if state == "stalleddl" && idle >= cfg.GracePeriod {
-				return "stalled download", true, nil
-			}
-			if !checkingState(state) && t.Availability < 1 {
-				return "availability below 1", true, nil
-			}
-		}
-		return "", false, nil
+	} else if age >= cfg.GracePeriod && !checkingState(state) {
+		return "missing from M-Team incomplete list", true, nil
 	}
 
-	// Completed seeding torrents.
-	if idle >= cfg.MaxIdle {
-		return "idle without upload", true, nil
+	if age >= cfg.GracePeriod && state == "stalleddl" && idle >= cfg.GracePeriod {
+		return "stalled download", true, nil
 	}
 	return "", false, nil
 }
