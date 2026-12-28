@@ -172,6 +172,7 @@ func TestContentLayoutConflicts(t *testing.T) {
 		{"NoSubfolder", "dir/file", "file"},
 		{"Subfolder", "archive.tar.gz", "archive/archive.tar.gz"},
 		{"Subfolder", "movie.2026.mkv", "movie.2026/movie.2026.mkv"},
+		{"Subfolder", ".hidden", ".hidden/.hidden"},
 	} {
 		paths, err := NewPathIndex([]Torrent{{Hash: "old", SavePath: "/other", DownloadPath: "/data", Files: []string{test.existing}}})
 		if err != nil {
@@ -181,6 +182,43 @@ func TestContentLayoutConflicts(t *testing.T) {
 		if conflict := paths.Reserve(storage, []string{test.parsed}, "new"); !strings.Contains(conflict, "/data/"+test.existing) {
 			t.Errorf("%s %q: unexpected conflict %q", test.layout, test.parsed, conflict)
 		}
+	}
+}
+
+func TestStorageRelativeInheritedDownloadPathAndWindowsPaths(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/api/v2/torrents/categories":
+			_, _ = io.WriteString(writer, `{"Media":{"savePath":"D:\\Media","download_path":"sub"},"Media/TV":{"savePath":""}}`)
+		case "/api/v2/app/preferences":
+			_, _ = io.WriteString(writer, `{"preallocate_all":false,"save_path":"C:\\Downloads","temp_path_enabled":true,"temp_path":"C:\\Temp"}`)
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+	tv, err := client.Storage(t.Context(), "Media/TV", "")
+	if err != nil {
+		t.Fatalf("Storage: %v", err)
+	}
+	if tv.SavePath != "D:/Media/TV" || tv.DownloadPath != "C:/Temp/sub" {
+		t.Fatalf("Storage = %#v, want SavePath=D:/Media/TV DownloadPath=C:/Temp/sub", tv)
+	}
+
+	paths, err := NewPathIndex([]Torrent{{
+		Hash:         "win",
+		SavePath:     `D:\Media\TV`,
+		DownloadPath: `C:\Temp\sub`,
+		Files:        []string{`show\ep1.mkv`},
+	}})
+	if err != nil {
+		t.Fatalf("NewPathIndex: %v", err)
+	}
+	if conflict := paths.Reserve(tv, []string{"show/ep1.mkv"}, "new"); !strings.Contains(conflict, "D:/Media/TV/show/ep1.mkv") {
+		t.Fatalf("expected Windows path conflict, got %q", conflict)
 	}
 }
 

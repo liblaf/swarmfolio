@@ -20,16 +20,16 @@ func TestSyncDryRunAndCompletionEndToEnd(t *testing.T) {
 	qbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/torrents/categories":
-			io.WriteString(w, `{"swarmfolio":{"savePath":""}}`)
+			_, _ = io.WriteString(w, `{"swarmfolio":{"savePath":""}}`)
 		case "/api/v2/torrents/info":
-			io.WriteString(w, `[]`)
+			_, _ = io.WriteString(w, `[]`)
 		case "/api/v2/sync/maindata":
-			io.WriteString(w, `{"server_state":{"free_space_on_disk":2199023255552}}`)
+			_, _ = io.WriteString(w, `{"server_state":{"free_space_on_disk":2199023255552}}`)
 		case "/api/v2/app/preferences":
-			io.WriteString(w, `{"preallocate_all":true}`)
+			_, _ = io.WriteString(w, `{"preallocate_all":true}`)
 		case "/api/v2/torrents/add":
 			added++
-			io.WriteString(w, "Ok.")
+			_, _ = io.WriteString(w, "Ok.")
 		default:
 			t.Fatalf("unexpected qB path %s", r.URL.Path)
 		}
@@ -39,11 +39,11 @@ func TestSyncDryRunAndCompletionEndToEnd(t *testing.T) {
 	mtServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/system/promotion/rules":
-			io.WriteString(w, `{"code":0,"data":[]}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":[]}`)
 		case "/api/mall/getGlobalFreeSingleListV2":
-			io.WriteString(w, `{"code":0,"data":{"normalList":[],"adultList":[]}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"normalList":[],"adultList":[]}}`)
 		case "/api/torrent/search":
-			io.WriteString(w, `{"code":0,"data":{"data":[{"id":77,"name":"Hot.Release","size":10737418240,"createdDate":"2026-12-02 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":2,"leechers":8}}]}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"data":[{"id":77,"name":"Hot.Release","size":10737418240,"createdDate":"2026-12-02 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":2,"leechers":8}}]}}`)
 		default:
 			t.Fatalf("unexpected M-Team path %s", r.URL.Path)
 		}

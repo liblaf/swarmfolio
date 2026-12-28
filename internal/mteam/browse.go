@@ -67,7 +67,7 @@ func (c *Client) RawPostForm(ctx context.Context, endpoint string, form url.Valu
 
 func validateRawEndpoint(endpoint string) error {
 	ep, err := url.Parse(endpoint)
-	if err != nil || ep.IsAbs() || !strings.HasPrefix(ep.Path, "/") {
+	if err != nil || ep.IsAbs() || ep.Host != "" || !strings.HasPrefix(ep.Path, "/") {
 		return fmt.Errorf("mteam: endpoint must be a relative path starting with /, got %q", endpoint)
 	}
 	clean := path.Clean(ep.Path)
@@ -241,7 +241,7 @@ func (c *Client) CommentsRaw(ctx context.Context, id int64) ([]json.RawMessage, 
 			return nil, fmt.Errorf("mteam: comments %d page %d: %w", id, page, err)
 		}
 		comments = append(comments, result.Data...)
-		if int64(page) >= totalPages || len(result.Data) == 0 {
+		if len(result.Data) == 0 || (totalPages > 0 && int64(page) >= totalPages) || (totalPages == 0 && len(result.Data) < commentPageSize) {
 			return comments, nil
 		}
 	}

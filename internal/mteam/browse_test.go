@@ -37,7 +37,7 @@ func TestSearchRaw(t *testing.T) {
 		if req.Mode != "normal" || req.Discount != "FREE" || len(req.Categories) != 1 || req.Categories[0] != "405" || req.SortField != "SEEDERS" || req.SortDirection != "DESC" || req.PageNumber != 1 {
 			t.Fatalf("unexpected request: %#v", req)
 		}
-		io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[`+rawItem+`]}}`)
+		_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[`+rawItem+`]}}`)
 	}))
 	defer srv.Close()
 
@@ -100,12 +100,12 @@ func TestDetailFilesCommentsCategoriesRaw(t *testing.T) {
 			if err := r.ParseForm(); err != nil || r.FormValue("id") != "1240594" {
 				t.Fatalf("detail form = %v, err = %v", r.Form, err)
 			}
-			io.WriteString(w, `{"code":0,"data":`+rawDetail+`}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":`+rawDetail+`}`)
 		case "/api/torrent/files":
 			if err := r.ParseForm(); err != nil || r.FormValue("id") != "1240594" {
 				t.Fatalf("files form = %v", r.Form)
 			}
-			io.WriteString(w, `{"code":0,"data":`+rawFiles+`}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":`+rawFiles+`}`)
 		case "/api/comment/fetchList":
 			var req struct {
 				RelationID string `json:"relationId"`
@@ -119,12 +119,12 @@ func TestDetailFilesCommentsCategoriesRaw(t *testing.T) {
 				t.Fatalf("comment req = %#v", req)
 			}
 			if req.PageNumber == 1 {
-				io.WriteString(w, `{"code":0,"data":{"totalPages":2,"data":[`+rawComment1+`]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":2,"data":[`+rawComment1+`]}}`)
 			} else {
-				io.WriteString(w, `{"code":0,"data":{"totalPages":2,"data":[`+rawComment2+`]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":2,"data":[`+rawComment2+`]}}`)
 			}
 		case "/api/torrent/categoryList":
-			io.WriteString(w, `{"code":0,"data":`+rawCategories+`}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":`+rawCategories+`}`)
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
@@ -169,7 +169,7 @@ func TestRawPostAndGuardrails(t *testing.T) {
 			if r.Header.Get("Content-Type") != "application/json" {
 				t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
 			}
-			io.WriteString(w, `{"code":0,"data":[{"id":"42","discount":"FREE"}]}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":[{"id":"42","discount":"FREE"}]}`)
 		case "/api/torrent/detail":
 			if r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
 				t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
@@ -178,7 +178,7 @@ func TestRawPostAndGuardrails(t *testing.T) {
 			if r.FormValue("id") != "7" {
 				t.Fatalf("form = %v", r.Form)
 			}
-			io.WriteString(w, `{"code":0,"data":{"id":"7"}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"7"}}`)
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
@@ -205,7 +205,37 @@ func TestRawPostAndGuardrails(t *testing.T) {
 	if _, err := client.RawPost(context.Background(), "https://evil.test/x", nil); err == nil {
 		t.Fatal("expected absolute URL refusal")
 	}
+	if _, err := client.RawPost(context.Background(), "//evil.test/api/test", nil); err == nil {
+		t.Fatal("expected protocol-relative URL refusal")
+	}
 	if _, err := client.RawPost(context.Background(), "/api/test", []byte("{not-json")); err == nil {
 		t.Fatal("expected invalid JSON refusal")
+	}
+}
+
+func TestCommentsRawPaginatesWhenTotalPagesOmitted(t *testing.T) {
+	t.Parallel()
+	page1Items := make([]string, commentPageSize)
+	for i := range page1Items {
+		page1Items[i] = `{"id":"1"}`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			PageNumber int `json:"pageNumber"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		if req.PageNumber == 1 {
+			_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":null,"data":[`+strings.Join(page1Items, ",")+`]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":null,"data":[{"id":"51"}]}}`)
+	}))
+	defer srv.Close()
+
+	comments, err := newTestClient(t, srv.URL, Config{}).CommentsRaw(context.Background(), 1240594)
+	if err != nil || len(comments) != commentPageSize+1 {
+		t.Fatalf("CommentsRaw len=%d err=%v, want %d", len(comments), err, commentPageSize+1)
 	}
 }

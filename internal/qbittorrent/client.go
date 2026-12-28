@@ -223,10 +223,11 @@ func (c *Client) ParseMetadata(ctx context.Context, metainfo []byte) ([]string, 
 	}
 	files := make([]string, len(parsed[0].Info.Files))
 	for i, file := range parsed[0].Info.Files {
-		if !fs.ValidPath(file.Path) || file.Path == "." {
+		name := strings.ReplaceAll(file.Path, "\\", "/")
+		if !fs.ValidPath(name) || name == "." {
 			return nil, fmt.Errorf("invalid qBittorrent metadata path %q", file.Path)
 		}
-		files[i] = file.Path
+		files[i] = name
 	}
 	return files, nil
 }
@@ -329,7 +330,7 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body io.R
 	if err != nil {
 		return nil, fmt.Errorf("qBittorrent %s %s: %w", method, endpoint, err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read qBittorrent response: %w", err)
@@ -341,7 +342,7 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body io.R
 		return nil, fmt.Errorf("qBittorrent returned HTTP %d", response.StatusCode)
 	}
 	if bytes.Equal(bytes.TrimSpace(payload), []byte("Fails.")) {
-		return nil, errors.New("qBittorrent rejected request: Fails.")
+		return nil, errors.New("qBittorrent rejected request: Fails")
 	}
 	return payload, nil
 }

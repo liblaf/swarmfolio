@@ -40,47 +40,42 @@ type Runner struct {
 }
 
 type Report struct {
-	Mode                    string             `json:"mode"`
-	GeneratedAt             time.Time          `json:"generated_at"`
-	ConfigPath              string             `json:"config_path,omitempty"`
-	FreeSpaceBytes          int64              `json:"free_space_bytes"`
-	OutstandingBytes        int64              `json:"outstanding_bytes"`
-	AvailableBytes          int64              `json:"available_bytes"`
-	ProjectedAvailableBytes int64              `json:"projected_available_bytes"`
-	RequiredFreeBytes       int64              `json:"required_free_bytes"`
-	TorrentCount            int                `json:"torrent_count"`
-	CandidateCount          int                `json:"candidate_count"`
-	Cleanups                []RemovalReport    `json:"cleanups"`
-	Reclaims                []RemovalReport    `json:"reclaims"`
-	Additions               []AdditionReport   `json:"additions"`
-	SkippedCandidates       []SkippedCandidate `json:"skipped_candidates,omitempty"`
-	Error                   string             `json:"error,omitempty"`
+	Mode                    string
+	FreeSpaceBytes          int64
+	OutstandingBytes        int64
+	AvailableBytes          int64
+	ProjectedAvailableBytes int64
+	RequiredFreeBytes       int64
+	Cleanups                []RemovalReport
+	Reclaims                []RemovalReport
+	Additions               []AdditionReport
+	SkippedCandidates       []SkippedCandidate
+	Error                   string
 }
 
 type RemovalReport struct {
-	Hash       string  `json:"hash"`
-	Name       string  `json:"name"`
-	SizeBytes  int64   `json:"size_bytes"`
-	Popularity float64 `json:"popularity"`
-	Reason     string  `json:"reason"`
-	Applied    bool    `json:"applied"`
+	Hash       string
+	Name       string
+	SizeBytes  int64
+	Popularity float64
+	Reason     string
+	Applied    bool
 }
 
 type AdditionReport struct {
-	CandidateID      int64      `json:"candidate_id"`
-	Name             string     `json:"name"`
-	SizeBytes        int64      `json:"size_bytes"`
-	Seeders          int64      `json:"seeders"`
-	Leechers         int64      `json:"leechers"`
-	UploadMultiplier int        `json:"upload_multiplier"`
-	Score            float64    `json:"score"`
-	FreeUntil        *time.Time `json:"free_until"`
-	Applied          bool       `json:"applied"`
+	CandidateID      int64
+	Name             string
+	SizeBytes        int64
+	Seeders          int64
+	Leechers         int64
+	UploadMultiplier int
+	Score            float64
+	Applied          bool
 }
 
 type SkippedCandidate struct {
-	CandidateID int64  `json:"candidate_id"`
-	Reason      string `json:"reason"`
+	CandidateID int64
+	Reason      string
 }
 
 func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr error) {
@@ -100,12 +95,10 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 		mode = "apply"
 	}
 	report = Report{
-		Mode:        mode,
-		GeneratedAt: now,
-		ConfigPath:  r.Config.Path,
-		Cleanups:    []RemovalReport{},
-		Reclaims:    []RemovalReport{},
-		Additions:   []AdditionReport{},
+		Mode:      mode,
+		Cleanups:  []RemovalReport{},
+		Reclaims:  []RemovalReport{},
+		Additions: []AdditionReport{},
 	}
 	if r.QBittorrent == nil || r.MTeam == nil {
 		return report, errors.New("app: qBittorrent and M-Team clients are required")
@@ -123,7 +116,6 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 	if err != nil {
 		return report, fmt.Errorf("read qBittorrent free_space_on_disk: %w", err)
 	}
-	report.TorrentCount = len(torrents)
 
 	hasIncompleteManaged := false
 	existingHashes := make(map[string]bool, len(torrents))
@@ -131,7 +123,7 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 	for i, t := range torrents {
 		existingHashes[strings.ToLower(t.Hash)] = true
 		mtID, _ := qbittorrent.ParseMTeamID(t.Comment)
-		if t.Category == r.Config.QBittorrent.Category && t.Progress < 1 && !strategy.IsAbnormalState(t.State) {
+		if t.Category == r.Config.QBittorrent.Category && t.Progress < 1 && !strategy.IsAbnormalState(t.State) && mtID > 0 {
 			hasIncompleteManaged = true
 		}
 		stratTorrents[i] = strategy.Torrent{
@@ -174,9 +166,9 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 		GracePeriod:           r.Config.Strategy.Cleanup.GracePeriod,
 	}
 
-	prep, err := strategy.Prepare(now, freeSpace, stratTorrents, incompleteOffers, stratCfg)
-	if err != nil {
-		return report, err
+	prep, prepErr := strategy.Prepare(now, freeSpace, stratTorrents, incompleteOffers, stratCfg)
+	if prepErr != nil && !errors.Is(prepErr, strategy.ErrInsufficientFreeSpace) {
+		return report, prepErr
 	}
 	report.FreeSpaceBytes = prep.FreeSpaceBytes
 	report.OutstandingBytes = prep.OutstandingBytes
@@ -194,6 +186,9 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 			return report, fmt.Errorf("apply disk reclaims: %w", err)
 		}
 	}
+	if prepErr != nil {
+		return report, prepErr
+	}
 
 	if !prep.CanAdd(stratCfg.MinSizeBytes) {
 		return report, nil
@@ -203,18 +198,18 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 	if err != nil {
 		return report, fmt.Errorf("search M-Team free torrents: %w", err)
 	}
-	report.CandidateCount = len(rawCandidates)
 	stratCandidates := make([]strategy.Offer, len(rawCandidates))
 	for i, c := range rawCandidates {
 		stratCandidates[i] = toStrategyOffer(c)
 	}
 
 	var paths qbittorrent.PathIndex
+	remainingTorrents := activeTorrents(torrents, report.Cleanups, report.Reclaims)
 	refused := 0
 	admitErr := prep.Admit(now, stratCandidates, stratCfg, func(item strategy.ScoredOffer) (bool, error) {
 		if apply {
 			if paths == nil {
-				paths, err = qbittorrent.NewPathIndex(torrents)
+				paths, err = qbittorrent.NewPathIndex(remainingTorrents)
 				if err != nil {
 					return false, err
 				}
@@ -286,15 +281,32 @@ func (r Runner) Execute(ctx context.Context, apply bool) (report Report, runErr 
 			Score:            item.Score,
 			Applied:          apply,
 		}
-		if !item.Offer.FreeUntil.IsZero() {
-			t := item.Offer.FreeUntil
-			rep.FreeUntil = &t
-		}
 		report.Additions = append(report.Additions, rep)
 		return true, nil
 	})
 	report.ProjectedAvailableBytes = prep.ProjectedAvail
 	return report, admitErr
+}
+
+func activeTorrents(torrents []qbittorrent.Torrent, groups ...[]RemovalReport) []qbittorrent.Torrent {
+	deleted := make(map[string]bool)
+	for _, group := range groups {
+		for _, rem := range group {
+			if rem.Applied {
+				deleted[strings.ToLower(rem.Hash)] = true
+			}
+		}
+	}
+	if len(deleted) == 0 {
+		return torrents
+	}
+	out := make([]qbittorrent.Torrent, 0, len(torrents))
+	for _, t := range torrents {
+		if !deleted[strings.ToLower(t.Hash)] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (r Runner) applyDeletes(ctx context.Context, removals []RemovalReport) error {

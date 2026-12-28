@@ -3,7 +3,11 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/release-assets.yaml':
+    '.github/workflows/go-release.yaml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
+        - 'goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de'
+    '.github/workflows/go-test.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
         - 'goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de'
@@ -25,10 +29,6 @@ workflows:
         - 'actions/upload-artifact@v7'
         - 'liblaf/megalinter-custom-flavor-all@main'
         - 'peter-evans/create-pull-request@v8'
-    '.github/workflows/test.yaml':
-        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
-        - 'goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de'
 dependencies:
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
@@ -62,7 +62,7 @@ dependencies:
         repo_id: 209873006
     'liblaf/megalinter-custom-flavor-all@main':
         ref: 'main'
-        commit: 'sha1-0f2506da6affd4f9ceb85615347e14701d01e359'
+        commit: 'sha1-a183d17c91c983991d1a489cadf64fa2143c1601'
         owner_id: 30631553
         repo_id: 1195920831
     'orhun/git-cliff-action@v4':
@@ -77,6 +77,6 @@ dependencies:
         repo_id: 197176365
     'rvben/rumdl@v0':
         ref: 'v0'
-        commit: 'sha1-237760b9734bb27a55594226f9a5aa91eeb33d90'
+        commit: 'sha1-fd5cb6dbca46cf91637c55567dbda6bfcdc20b06'
         owner_id: 5196381
         repo_id: 940812004

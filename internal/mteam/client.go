@@ -257,7 +257,7 @@ func (c *Client) Incomplete(ctx context.Context) ([]Torrent, error) {
 			return nil, fmt.Errorf("mteam: incomplete page %d: %w", page, err)
 		}
 		var result struct {
-			TotalPages stringOrNumber `json:"totalPages"`
+			TotalPages optionalStringOrNumber `json:"totalPages"`
 			Data       []struct {
 				Torrent json.RawMessage `json:"torrent"`
 			} `json:"data"`
@@ -282,7 +282,7 @@ func (c *Client) Incomplete(ctx context.Context) ([]Torrent, error) {
 				offers = append(offers, t)
 			}
 		}
-		if int64(page) >= totalPages || len(result.Data) == 0 {
+		if len(result.Data) == 0 || (totalPages > 0 && int64(page) >= totalPages) || (totalPages == 0 && len(result.Data) < offerPageSize) {
 			return offers, nil
 		}
 	}
@@ -293,17 +293,9 @@ func (c *Client) Download(ctx context.Context, id int64) ([]byte, error) {
 	if id <= 0 {
 		return nil, fmt.Errorf("mteam: torrent ID must be positive, got %d", id)
 	}
-	req, err := c.newRequest(ctx, http.MethodPost, "/api/torrent/genDlToken?id="+strconv.FormatInt(id, 10), nil)
+	payload, err := c.genDlToken(ctx, id)
 	if err != nil {
 		return nil, err
-	}
-	resp, err := c.noRedirectHTTP.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: generate download token: %w", err)
-	}
-	payload, err := readResponse(resp)
-	if err != nil {
-		return nil, fmt.Errorf("mteam: generate download token: %w", err)
 	}
 	if err := checkDownloadAPIError(payload); err != nil {
 		return nil, fmt.Errorf("mteam: generate download token: %w", err)
@@ -335,6 +327,18 @@ func (c *Client) Download(ctx context.Context, id int64) ([]byte, error) {
 		return nil, errors.New("mteam: download torrent: response is not valid torrent metainfo")
 	}
 	return data, nil
+}
+
+// genDlToken requests a download token, retrying only explicit rate-limit
+// responses (HTTP 429 or API code 4) where no token was generated. Network
+// timeouts and 5xx errors are not retried to avoid double-spending daily quota.
+func (c *Client) genDlToken(ctx context.Context, id int64) ([]byte, error) {
+	endpoint := "/api/torrent/genDlToken?id=" + strconv.FormatInt(id, 10)
+	payload, err := c.doPostWithRetry(ctx, endpoint, "", nil, false)
+	if err != nil {
+		return nil, fmt.Errorf("mteam: generate download token: %w", err)
+	}
+	return payload, nil
 }
 
 type promoRule struct {
@@ -454,24 +458,30 @@ func (c *Client) memberID(ctx context.Context) (int64, error) {
 }
 
 func (c *Client) postRetry(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
-	return c.postRetryWithType(ctx, endpoint, "application/json", body)
+	return c.doPostWithRetry(ctx, endpoint, "application/json", body, true)
 }
 
 func (c *Client) postFormRetry(ctx context.Context, endpoint string, form url.Values) ([]byte, error) {
-	return c.postRetryWithType(ctx, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()))
+	return c.doPostWithRetry(ctx, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), true)
 }
 
-func (c *Client) postRetryWithType(ctx context.Context, endpoint, contentType string, body []byte) ([]byte, error) {
+func (c *Client) doPostWithRetry(ctx context.Context, endpoint, contentType string, body []byte, retryTransient bool) ([]byte, error) {
 	const maxAttempts = 5
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req, err := c.newRequest(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		var bodyReader io.Reader
+		if len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+		}
+		req, err := c.newRequest(ctx, http.MethodPost, endpoint, bodyReader)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", contentType)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
 		resp, err := c.noRedirectHTTP.Do(req)
 		retry := false
 		if err == nil {
@@ -482,9 +492,11 @@ func (c *Client) postRetryWithType(ctx context.Context, endpoint, contentType st
 					return payload, nil
 				}
 				retry = true
-			} else {
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				retry = true
+			} else if retryTransient {
 				switch resp.StatusCode {
-				case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 					retry = true
 				}
 			}
@@ -492,7 +504,7 @@ func (c *Client) postRetryWithType(ctx context.Context, endpoint, contentType st
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !retry {
+		if !retry && retryTransient {
 			var netErr net.Error
 			if resp == nil || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 				retry = errors.As(err, &netErr) && netErr.Timeout()
@@ -651,7 +663,7 @@ func isActiveWindow(now, start, end time.Time) bool {
 
 func (c *Client) newRequest(ctx context.Context, method, endpoint string, body io.Reader) (*http.Request, error) {
 	ep, err := url.Parse(endpoint)
-	if err != nil || ep.IsAbs() {
+	if err != nil || ep.IsAbs() || ep.Host != "" {
 		return nil, fmt.Errorf("mteam: invalid endpoint %q", endpoint)
 	}
 	u := *c.baseURL
@@ -666,7 +678,7 @@ func (c *Client) newRequest(ctx context.Context, method, endpoint string, body i
 }
 
 func readResponse(resp *http.Response) ([]byte, error) {
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err

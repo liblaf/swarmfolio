@@ -1,7 +1,6 @@
 package qbittorrent
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,7 +50,7 @@ func (c *Client) Storage(ctx context.Context, category, savePath string) (Storag
 		return Storage{}, errors.New("qBittorrent preferences response lacks preallocate_all")
 	}
 
-	save, temp, enabled := prefs.SavePath, prefs.TempPath, prefs.TempEnabled
+	save, temp, enabled := cleanServerPath(prefs.SavePath), cleanServerPath(prefs.TempPath), prefs.TempEnabled
 	if category != "" && (savePath == "" || prefs.ManualCategory) {
 		var current, inheritedDir string
 		for part := range strings.SplitSeq(category, "/") {
@@ -60,7 +59,7 @@ func (c *Client) Storage(ctx context.Context, category, savePath string) (Storag
 			// Implicit save paths extend the parent. Explicit relative
 			// paths start at the global save directory.
 			if cat.SavePath == "" {
-				save = path.Join(save, part)
+				save = joinServerPath(save, part)
 			} else {
 				save = resolvePath(prefs.SavePath, cat.SavePath)
 			}
@@ -82,13 +81,17 @@ func (c *Client) Storage(ctx context.Context, category, savePath string) (Storag
 			default:
 				return Storage{}, fmt.Errorf("invalid download path for category %q", current)
 			}
-			temp = resolvePath(temp, cmp.Or(dir, part))
+			if dir == "" {
+				temp = joinServerPath(temp, part)
+			} else {
+				temp = resolvePath(prefs.TempPath, dir)
+			}
 		}
 	}
 	if savePath != "" {
 		save = resolvePath(save, strings.TrimSpace(savePath))
 		if !enabled {
-			temp = prefs.TempPath
+			temp = cleanServerPath(prefs.TempPath)
 		}
 		enabled = prefs.TempEnabled
 	}
@@ -99,10 +102,53 @@ func (c *Client) Storage(ctx context.Context, category, savePath string) (Storag
 }
 
 func resolvePath(base, dir string) string {
-	if path.IsAbs(dir) {
-		return path.Clean(dir)
+	if isAbsServerPath(dir) {
+		return cleanServerPath(dir)
 	}
-	return path.Join(base, dir)
+	return joinServerPath(base, dir)
+}
+
+func cleanServerPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(p, "//") && !strings.HasPrefix(p, "///") {
+		return "/" + path.Clean(p[1:])
+	}
+	clean := path.Clean(p)
+	if len(clean) == 2 && isDrivePrefix(p) {
+		return clean + "/"
+	}
+	return clean
+}
+
+func joinServerPath(base, elem string) string {
+	base = cleanServerPath(base)
+	elem = cleanServerPath(elem)
+	if base == "" {
+		return elem
+	}
+	if elem == "" || elem == "." {
+		return base
+	}
+	if strings.HasPrefix(base, "//") {
+		return "/" + path.Join(base[1:], elem)
+	}
+	return path.Join(base, elem)
+}
+
+func isAbsServerPath(p string) bool {
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\") {
+		return true
+	}
+	return isDrivePrefix(p) && len(p) >= 3 && (p[2] == '/' || p[2] == '\\')
+}
+
+func isDrivePrefix(p string) bool {
+	return len(p) >= 2 &&
+		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) &&
+		p[1] == ':'
 }
 
 // PathIndex tracks files across categories and within one batch. A shared
@@ -115,13 +161,14 @@ func NewPathIndex(torrents []Torrent) (PathIndex, error) {
 		if t.SavePath == "" || len(t.Files) == 0 {
 			return nil, fmt.Errorf("qBittorrent omitted file paths for torrent %s", t.Hash)
 		}
-		for _, name := range t.Files {
+		for _, rawName := range t.Files {
+			name := strings.ReplaceAll(rawName, "\\", "/")
 			if !fs.ValidPath(name) || name == "." {
-				return nil, fmt.Errorf("invalid path %q for torrent %s", name, t.Hash)
+				return nil, fmt.Errorf("invalid path %q for torrent %s", rawName, t.Hash)
 			}
-			owners[path.Join(t.SavePath, name)] = t.Hash
+			owners[joinServerPath(t.SavePath, name)] = t.Hash
 			if t.DownloadPath != "" {
-				owners[path.Join(t.DownloadPath, name)] = t.Hash
+				owners[joinServerPath(t.DownloadPath, name)] = t.Hash
 			}
 		}
 	}
@@ -137,7 +184,7 @@ func (owners PathIndex) Reserve(s Storage, files []string, owner string) string 
 		name := files[0]
 		files = nil
 		for i, c := range name {
-			if c == '.' {
+			if c == '.' && i > 0 {
 				files = append(files, path.Join(name[:i], name))
 			}
 		}
@@ -146,15 +193,16 @@ func (owners PathIndex) Reserve(s Storage, files []string, owner string) string 
 		}
 	}
 	paths := make([]string, 0, len(files))
-	for _, name := range files {
+	for _, rawName := range files {
+		name := strings.ReplaceAll(rawName, "\\", "/")
 		if s.layout == "NoSubfolder" {
 			if _, rest, ok := strings.Cut(name, "/"); ok {
 				name = rest
 			}
 		}
-		paths = append(paths, path.Join(s.SavePath, name))
+		paths = append(paths, joinServerPath(s.SavePath, name))
 		if s.DownloadPath != "" {
-			paths = append(paths, path.Join(s.DownloadPath, name))
+			paths = append(paths, joinServerPath(s.DownloadPath, name))
 		}
 	}
 	for _, file := range paths {

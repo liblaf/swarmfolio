@@ -92,7 +92,7 @@ func (o *options) mteamSearchCommand() *cobra.Command {
 						seen[id] = true
 						results = append(results, raw)
 					}
-					if len(items) == 0 || (totalPages > 0 && int64(page) >= totalPages) || len(items) < pageSize {
+					if len(items) == 0 || (totalPages > 0 && int64(page) >= totalPages) || (totalPages == 0 && len(items) < pageSize) {
 						break
 					}
 				}
@@ -325,11 +325,16 @@ func parsePositiveID(raw string) (int64, error) {
 
 func parsePositiveIDs(args []string) ([]int64, error) {
 	ids := make([]int64, 0, len(args))
+	seen := make(map[int64]bool, len(args))
 	for _, raw := range args {
 		id, err := parsePositiveID(raw)
 		if err != nil {
 			return nil, err
 		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		ids = append(ids, id)
 	}
 	return ids, nil

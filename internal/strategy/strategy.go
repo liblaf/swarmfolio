@@ -15,6 +15,12 @@ import (
 	"github.com/liblaf/swarmfolio/internal/qbittorrent"
 )
 
+// ErrInsufficientFreeSpace means Stage 1 cleanups and Stage 2 reclaims cannot
+// restore MinFreeBytes even after removing all managed torrents. Prepare still
+// returns the scheduled Cleanups and Reclaims so callers can apply them before
+// surfacing the error.
+var ErrInsufficientFreeSpace = errors.New("insufficient free space")
+
 // Offer is a free candidate or an incomplete account torrent from M-Team.
 type Offer struct {
 	ID               int64
@@ -246,13 +252,13 @@ func Prepare(now time.Time, freeSpaceOnDisk int64, torrents []Torrent, incomplet
 	reclaimFrom(&seeds, "reclaim free space (seed)")
 	reclaimFrom(&incomplete, "reclaim free space (incomplete)")
 
+	out.ProjectedAvail = projected
+	out.existingIDs = existingIDs
 	if projected < cfg.MinFreeBytes {
-		return Prepared{}, fmt.Errorf("cannot restore %d bytes of free space even after deleting all managed torrents (projected available %d bytes)", cfg.MinFreeBytes, projected)
+		return out, fmt.Errorf("%w: cannot restore %d bytes of free space even after deleting all managed torrents (projected available %d bytes)", ErrInsufficientFreeSpace, cfg.MinFreeBytes, projected)
 	}
 
 	out.AdditionLimit = max(0, cfg.MaxDownloading-len(incomplete))
-	out.ProjectedAvail = projected
-	out.existingIDs = existingIDs
 	return out, nil
 }
 

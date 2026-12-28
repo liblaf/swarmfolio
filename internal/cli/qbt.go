@@ -176,7 +176,7 @@ func (o *options) qbtAddCommand() *cobra.Command {
 			hasFiles := len(args) > 0
 			hasMTeam := cmd.Flags().Changed("mteam")
 			if hasFiles == hasMTeam {
-				return errors.New("provide either torrent file path(s) (or -) or --mteam <id>...")
+				return errors.New("provide either torrent file path(s) (or -) or --mteam IDs")
 			}
 			if hasMTeam {
 				if len(mteamIDs) == 0 {
@@ -208,6 +208,9 @@ func (o *options) qbtAddCommand() *cobra.Command {
 			}
 			if category != "" && strings.TrimSpace(category) != category {
 				return errors.New("--category must be trimmed")
+			}
+			if savePath != "" && strings.TrimSpace(savePath) != savePath {
+				return errors.New("--save-path must be trimmed")
 			}
 
 			settings, err := config.Load(o.configPath)
@@ -326,7 +329,11 @@ func (o *options) qbtAddCommand() *cobra.Command {
 					AutoTMM:      autoTMM,
 					Stopped:      stopped,
 				}); err != nil {
-					return err
+					addErr := fmt.Errorf("add %s: %w", item.metainfoName, err)
+					if len(results) > 0 {
+						return errors.Join(addErr, writeJSON(o.stdout, results))
+					}
+					return addErr
 				}
 				results = append(results, qbtAddResult{
 					MTeamID:    item.mteamID,

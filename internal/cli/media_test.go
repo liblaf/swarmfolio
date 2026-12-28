@@ -40,26 +40,26 @@ func TestMTeamRawJSONCommands(t *testing.T) {
 			}
 			switch req.Keyword {
 			case "kw1":
-				io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"10","name":"First","standard":"1","videoCodec":"16","status":{"discount":"NORMAL","promotionRule":{"discount":"FREE"}}},{"id":"20","name":"Second","status":{"discount":"PERCENT_50"}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"10","name":"First","standard":"1","videoCodec":"16","status":{"discount":"NORMAL","promotionRule":{"discount":"FREE"}}},{"id":"20","name":"Second","status":{"discount":"PERCENT_50"}}]}}`)
 			case "kw2":
 				// Duplicate id=20 must deduplicate while preserving first-seen order.
-				io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"20","name":"Second","status":{"discount":"PERCENT_50"}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"20","name":"Second","status":{"discount":"PERCENT_50"}}]}}`)
 			case "":
-				io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"30","name":"Browse","status":{"discount":"FREE"}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"30","name":"Browse","status":{"discount":"FREE"}}]}}`)
 			default:
 				t.Fatalf("unexpected keyword %q", req.Keyword)
 			}
 		case "/api/torrent/categoryList":
 			categoryHits++
-			io.WriteString(w, `{"code":0,"data":{"list":[{"id":"449","parent":null,"nameEng":"Anime","nameChs":"動漫"}]}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"list":[{"id":"449","parent":null,"nameEng":"Anime","nameChs":"動漫"}]}}`)
 		case "/api/torrent/detail":
 			_ = r.ParseForm()
 			id := r.FormValue("id")
-			io.WriteString(w, `{"code":0,"data":{"id":"`+id+`","name":"Detail-`+id+`","videoCodec":"16","mediainfo":"General & Format","status":{"discount":"PERCENT_50","promotionRule":{"discount":"FREE"}}}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"`+id+`","name":"Detail-`+id+`","videoCodec":"16","mediainfo":"General & Format","status":{"discount":"PERCENT_50","promotionRule":{"discount":"FREE"}}}}`)
 		case "/api/torrent/files":
 			_ = r.ParseForm()
 			id := r.FormValue("id")
-			io.WriteString(w, `{"code":0,"data":[{"name":"`+id+`-E01.mkv","size":"4500"}]}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":[{"name":"`+id+`-E01.mkv","size":"4500"}]}`)
 		case "/api/comment/fetchList":
 			var req struct {
 				RelationID string `json:"relationId"`
@@ -67,9 +67,9 @@ func TestMTeamRawJSONCommands(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatal(err)
 			}
-			io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"99","text":"Comment for `+req.RelationID+`"}]}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":1,"data":[{"id":"99","text":"Comment for `+req.RelationID+`"}]}}`)
 		case "/api/system/promotion/rules":
-			io.WriteString(w, `{"code":0,"data":[{"id":"42","discount":"FREE"}]}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":[{"id":"42","discount":"FREE"}]}`)
 		default:
 			t.Fatalf("unexpected M-Team path %s", r.URL.Path)
 		}
@@ -104,10 +104,10 @@ func TestMTeamRawJSONCommands(t *testing.T) {
 		t.Fatalf("browse search = %s", stdout.String())
 	}
 
-	// 2. mteam detail outputs raw JSON array without extra categoryList calls or HTML escaping.
+	// 2. mteam detail outputs raw JSON array without extra categoryList calls, deduplicates IDs, and skips HTML escaping.
 	stdout.Reset()
 	cmd = New(&stdout, &stderr)
-	cmd.SetArgs([]string{"--config", cfgPath, "mteam", "detail", "20", "10"})
+	cmd.SetArgs([]string{"--config", cfgPath, "mteam", "detail", "20", "10", "20"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("mteam detail: %v", err)
 	}
@@ -202,6 +202,7 @@ func TestMTeamDownloadAndQBTCommands(t *testing.T) {
 	}
 	existingTorrentsJSON := `[]`
 	existingCategoriesJSON := `{"swarmfolio":{"savePath":"/data/sf"},"Anime":{"savePath":"/data/anime"},"Movie":{"savePath":"/data/movies"}}`
+	failSecondAdd := false
 
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp := func(status int, body string) *http.Response {
@@ -243,12 +244,15 @@ func TestMTeamDownloadAndQBTCommands(t *testing.T) {
 					t.Fatal(err)
 				}
 				raw, _ := io.ReadAll(f)
-				f.Close()
+				_ = f.Close()
 				if r.URL.Path == "/api/v2/torrents/parseMetadata" {
 					if bytes.Contains(raw, []byte("test2")) {
 						return resp(http.StatusOK, `[{"info":{"files":[{"path":"test2"}]}}]`), nil
 					}
 					return resp(http.StatusOK, `[{"info":{"files":[{"path":"test1"}]}}]`), nil
+				}
+				if failSecondAdd && bytes.Contains(raw, []byte("test2")) {
+					return resp(http.StatusInternalServerError, "boom"), nil
 				}
 				addedTorrents = append(addedTorrents, struct {
 					category string
@@ -296,6 +300,9 @@ func TestMTeamDownloadAndQBTCommands(t *testing.T) {
 	}
 	if _, err := runCLI(nil, "mteam", "download", "1240594", "-o", outFile); err == nil {
 		t.Fatal("expected overwrite refusal without --force")
+	}
+	if _, err := runCLI(nil, "mteam", "download", "1240594", "-o", outFile, "--force"); err != nil {
+		t.Fatalf("mteam download --force: %v", err)
 	}
 	if out, err := runCLI(nil, "mteam", "download", "1240594", "-o", "-"); err != nil || out != sampleTorrent1 {
 		t.Fatalf("download to stdout = %q, err = %v", out, err)
@@ -397,16 +404,29 @@ func TestMTeamDownloadAndQBTCommands(t *testing.T) {
 		t.Fatalf("expected info_hash duplicate error, got %v", err)
 	}
 
-	// 8. Validation errors: neither/both inputs, duplicate --mteam ID, --comment with --mteam.
+	// 8. Validation errors: neither/both inputs, duplicate --mteam ID, --comment with --mteam, untrimmed --save-path.
 	for _, badArgs := range [][]string{
 		{"qbt", "add"},
 		{"qbt", "add", outFile, "--mteam", "1240594"},
 		{"qbt", "add", "--mteam", "1240594,1240594"},
 		{"qbt", "add", "--mteam", "1240594", "--comment", "foo"},
+		{"qbt", "add", outFile, "--save-path", " /custom "},
 	} {
 		if _, err := runCLI(nil, badArgs...); err == nil {
 			t.Fatalf("expected error for %v", badArgs)
 		}
+	}
+
+	// 9. Partial failure in a multi-torrent batch still reports already-added items alongside the error.
+	existingTorrentsJSON = `[]`
+	failSecondAdd = true
+	out, err = runCLI(nil, "qbt", "add", "--mteam", "1240594,1240595", "--category", "Anime")
+	if err == nil || !strings.Contains(err.Error(), "1240595.torrent") {
+		t.Fatalf("expected error naming 1240595.torrent, got %v", err)
+	}
+	var partial []qbtAddResult
+	if jsonErr := json.Unmarshal([]byte(out), &partial); jsonErr != nil || len(partial) != 1 || partial[0].MTeamID != 1240594 {
+		t.Fatalf("partial stdout = %q, parsed = %#v, err = %v", out, partial, jsonErr)
 	}
 }
 

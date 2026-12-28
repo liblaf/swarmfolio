@@ -117,20 +117,42 @@ func writeJSON(w io.Writer, value any) error {
 }
 
 func writeFile(path string, data []byte, dirMode, fileMode os.FileMode, force bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return fmt.Errorf("create directory for %q: %w", path, err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
 	if !force {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	}
-	file, err := os.OpenFile(path, flags, fileMode)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%s already exists (use --force to replace it)", path)
+		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%s already exists (use --force to replace it)", path)
+			}
+			return fmt.Errorf("create %q: %w", path, err)
 		}
-		return fmt.Errorf("create %q: %w", path, err)
+		if err := finishWrite(file, data, fileMode); err != nil {
+			_ = os.Remove(path)
+			return err
+		}
+		return nil
 	}
+
+	tmp, err := os.CreateTemp(dir, ".swarmfolio-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file for %q: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	if err := finishWrite(tmp, data, fileMode); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace %q: %w", path, err)
+	}
+	return nil
+}
+
+func finishWrite(file *os.File, data []byte, fileMode os.FileMode) error {
 	var chmodErr error
 	if runtime.GOOS != "windows" {
 		chmodErr = file.Chmod(fileMode)

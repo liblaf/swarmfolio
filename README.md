@@ -3,7 +3,7 @@
 ![Swarmfolio](https://socialify.git.ci/liblaf/swarmfolio/image?description=1&forks=1&issues=1&language=1&name=1&owner=1&pattern=Transparent&pulls=1&stargazers=1&theme=Auto)
 
 [![Made with Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-black.json)](https://github.com/copier-org/copier)
-[![Test](https://github.com/liblaf/swarmfolio/actions/workflows/test.yaml/badge.svg)](https://github.com/liblaf/swarmfolio/actions/workflows/test.yaml)
+[![Test](https://github.com/liblaf/swarmfolio/actions/workflows/go-test.yaml/badge.svg)](https://github.com/liblaf/swarmfolio/actions/workflows/go-test.yaml)
 [![MegaLinter](https://github.com/liblaf/swarmfolio/actions/workflows/shared-mega-linter.yaml/badge.svg)](https://github.com/liblaf/swarmfolio/actions/workflows/shared-mega-linter.yaml)
 [![Release](https://img.shields.io/github/v/release/liblaf/swarmfolio?logo=github)](https://github.com/liblaf/swarmfolio/releases/latest)
 
@@ -66,7 +66,7 @@ Swarmfolio targets qBittorrent 5.2+ (which exposes `comment` and `popularity` in
 
 ## ⚙️ Configuration
 
-Create `~/.config/swarmfolio/config.toml` (or pass `--config <path>`):
+Create `~/.config/swarmfolio/config.toml` (or your OS config directory per Go's `os.UserConfigDir`, or pass `--config <path>`):
 
 ```toml
 [mteam]
@@ -104,7 +104,7 @@ estimated-download-rate = "100 Mbps"
 max-downloading = 3
 ```
 
-Create the configured category (`swarmfolio`) in qBittorrent before running, and set its per-category share limits in qBittorrent (for example, seeding time / inactive seeding time with `Remove torrent and its files`) to retire completed seeds. Preview a read-only pass (zero download token quota used) or apply changes:
+Create the configured category (`swarmfolio`) in qBittorrent before running, set qBittorrent's maximum active downloads to at least `strategy.add.max-downloading` (so new tasks do not sit in `queuedDL`), and set per-category share limits in qBittorrent (for example, seeding time / inactive seeding time with `Remove torrent and its files`) to retire completed seeds. Preview a read-only pass (zero download token quota used) or apply changes:
 
 ```bash
 swarmfolio sync --dry-run

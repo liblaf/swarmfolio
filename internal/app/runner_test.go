@@ -15,6 +15,7 @@ import (
 	"github.com/liblaf/swarmfolio/internal/config"
 	"github.com/liblaf/swarmfolio/internal/mteam"
 	"github.com/liblaf/swarmfolio/internal/qbittorrent"
+	"github.com/liblaf/swarmfolio/internal/strategy"
 )
 
 const (
@@ -341,5 +342,61 @@ func TestMissingFileListStopsOnlyAdditions(t *testing.T) {
 	}
 	if len(qb.deleted) != 1 || !slices.Equal(qb.deleted[0], []string{"broken"}) || len(mt.downloads) != 0 {
 		t.Fatalf("deleted = %v, downloads = %v", qb.deleted, mt.downloads)
+	}
+}
+
+func TestInsufficientSpaceStillExecutesCleanupsAndReclaims(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	qb := &fakeQB{
+		freeSpace:      800 * GiB,
+		preallocateAll: true,
+		torrents: []qbittorrent.Torrent{
+			{Hash: "nonfree", Name: "nonfree", Category: "swarmfolio", Progress: 0.3, Size: 50 * GiB, State: "downloading", Comment: "50", AddedOn: now.Add(-10 * time.Minute), LastActivity: now},
+			{Hash: "seed1", Name: "seed1", Category: "swarmfolio", Progress: 1, Size: 100 * GiB, Popularity: 0.5, State: "uploading", AddedOn: now.Add(-24 * time.Hour), LastActivity: now},
+		},
+	}
+	mt := &fakeMTeam{
+		incomplete: []mteam.Torrent{{ID: 50, Name: "nonfree", Size: 50 * GiB, Free: false}},
+		candidates: []mteam.Torrent{{ID: 99, Name: "hot", Size: 2 * GiB, Seeders: 1, Leechers: 10, Free: true, UploadMultiplier: 1}},
+	}
+
+	report, err := (Runner{Config: testSettings(t), QBittorrent: qb, MTeam: mt, Now: func() time.Time { return now }}).Execute(t.Context(), true)
+	if !errors.Is(err, strategy.ErrInsufficientFreeSpace) {
+		t.Fatalf("Execute err = %v, want ErrInsufficientFreeSpace", err)
+	}
+	if len(qb.deleted) != 2 || !slices.Equal(qb.deleted[0], []string{"nonfree"}) || !slices.Equal(qb.deleted[1], []string{"seed1"}) {
+		t.Fatalf("deleted = %v, want [[nonfree] [seed1]]", qb.deleted)
+	}
+	if mt.searchHits != 0 || len(qb.added) != 0 {
+		t.Fatalf("unexpected Stage 3 activity: searchHits=%d added=%v", mt.searchHits, qb.added)
+	}
+	if report.RequiredFreeBytes != 1*TiB || report.ProjectedAvailableBytes != 950*GiB || !report.Cleanups[0].Applied || !report.Reclaims[0].Applied {
+		t.Fatalf("report = %#v", report)
+	}
+}
+
+func TestDeletedTorrentsDoNotBlockStage3PathIndex(t *testing.T) {
+	t.Parallel()
+	qb := &fakeQB{
+		freeSpace: 2 * TiB,
+		torrents: []qbittorrent.Torrent{
+			// Broken torrent with missing file list and a deleted torrent with overlapping path:
+			// both are removed in Stage 1, so Stage 3 must still add the fresh candidate.
+			{Hash: "broken-nofiles", Category: "swarmfolio", State: "error", SavePath: "/data"},
+			{Hash: "broken-overlap", Category: "swarmfolio", State: "error", SavePath: "/data", Files: []string{"show/ep1.mkv"}},
+		},
+		files: [][]string{{"show/ep1.mkv"}},
+	}
+	mt := &fakeMTeam{
+		candidates: []mteam.Torrent{{ID: 10, Size: 2 * GiB, Free: true, Seeders: 1, Leechers: 10, UploadMultiplier: 1}},
+	}
+
+	report, err := (Runner{Config: testSettings(t), QBittorrent: qb, MTeam: mt}).Execute(t.Context(), true)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(qb.added) != 1 || qb.added[0] != "10.torrent" || len(report.Additions) != 1 {
+		t.Fatalf("added = %v, report = %#v", qb.added, report)
 	}
 }

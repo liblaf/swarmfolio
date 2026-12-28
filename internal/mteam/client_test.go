@@ -21,7 +21,7 @@ func TestSearchGlobalFree(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/system/promotion/rules":
-			io.WriteString(w, `{"code":"0","data":[{"id":"42","discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00","categories":[],"teams":[]}]}`)
+			_, _ = io.WriteString(w, `{"code":"0","data":[{"id":"42","discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00","categories":[],"teams":[]}]}`)
 		case "/api/torrent/search":
 			searchCalls++
 			var q searchRequest
@@ -31,7 +31,7 @@ func TestSearchGlobalFree(t *testing.T) {
 			if q.Mode != "all" || q.Discount != "" || q.SortField != "LEECHERS" || q.SortDirection != "DESC" || q.PageSize != 200 {
 				t.Fatalf("unexpected query: %#v", q)
 			}
-			io.WriteString(w, `{"code":0,"data":{"data":[
+			_, _ = io.WriteString(w, `{"code":0,"data":{"data":[
 				{"id":"10","name":"global-free","size":"1024","createdDate":"2026-12-02 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":"3","leechers":"9","promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00"}}},
 				{"id":11,"name":"2x-and-global-free","size":2048,"createdDate":"2026-12-02 00:00:00","status":{"discount":"_2X_PERCENT_50","discountEndTime":"2026-12-05 00:00:00","seeders":2,"leechers":5,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-04 00:00:00"}}},
 				{"id":12,"name":"not-free","size":512,"createdDate":"2026-12-02 00:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":1,"leechers":5}}
@@ -69,7 +69,7 @@ func TestSearchNonGlobalMergesAllSources(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/system/promotion/rules":
-			io.WriteString(w, `{"code":0,"data":[
+			_, _ = io.WriteString(w, `{"code":0,"data":[
 				{"id":"1","discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00","categories":["401"],"teams":[]},
 				{"id":"3","discount":"_2X_FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00","categories":["401"],"teams":[]},
 				{"id":"2","discount":"FREE","startTime":"2026-12-10 00:00:00","endTime":"2026-12-12 00:00:00","categories":[],"teams":[]}
@@ -82,17 +82,17 @@ func TestSearchNonGlobalMergesAllSources(t *testing.T) {
 			switch q.Discount {
 			case "FREE":
 				discounts = append(discounts, "FREE")
-				io.WriteString(w, `{"code":0,"data":{"data":[{"id":1,"name":"free","size":1024,"createdDate":"2026-12-02 01:00:00","status":{"discount":"FREE","discountEndTime":"2026-12-03 00:00:00","seeders":2,"leechers":5}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"data":[{"id":1,"name":"free","size":1024,"createdDate":"2026-12-02 01:00:00","status":{"discount":"FREE","discountEndTime":"2026-12-03 00:00:00","seeders":2,"leechers":5}}]}}`)
 			case "_2X_FREE":
 				discounts = append(discounts, "_2X_FREE")
-				io.WriteString(w, `{"code":0,"data":{"data":[{"id":2,"name":"double","size":2048,"createdDate":"2026-12-02 01:00:00","status":{"discount":"_2X_FREE","discountEndTime":null,"seeders":1,"leechers":4}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"data":[{"id":2,"name":"double","size":2048,"createdDate":"2026-12-02 01:00:00","status":{"discount":"_2X_FREE","discountEndTime":null,"seeders":1,"leechers":4}}]}}`)
 			default:
 				scoped = append(scoped, q)
-				io.WriteString(w, `{"code":0,"data":{"data":[{"id":4,"name":"scoped","size":4096,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":6,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00"}}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"data":[{"id":4,"name":"scoped","size":4096,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":6,"promotionRule":{"discount":"FREE","startTime":"2026-12-01 00:00:00","endTime":"2026-12-03 00:00:00"}}}]}}`)
 			}
 		case "/api/mall/getGlobalFreeSingleListV2":
 			mallQuery = r.URL.RawQuery
-			io.WriteString(w, `{"code":0,"data":{
+			_, _ = io.WriteString(w, `{"code":0,"data":{
 				"normalList":[
 					{"item":{"status":"ONGOING"},"torrent":null},
 					{"item":{"status":"ONGOING"},"torrent":{"id":3,"name":"mall","size":3072,"createdDate":"2026-12-02 01:00:00","status":{"discount":"NORMAL","discountEndTime":null,"seeders":2,"leechers":8,"mallSingleFree":{"status":"ONGOING","startDate":"2026-12-01 00:00:00","endDate":"2026-12-04 00:00:00"}}}},
@@ -168,17 +168,17 @@ func TestIncompletePaginatesAndIncludesNonFree(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/member/profile":
-			io.WriteString(w, `{"code":0,"data":{"id":"42"}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"42"}}`)
 		case "/api/member/getUserTorrentList":
 			var req struct {
 				PageNumber int `json:"pageNumber"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if req.PageNumber == 1 {
-				io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":{"id":1,"name":"free","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":1,"leechers":1}}}]}}`)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":{"id":1,"name":"free","size":1,"createdDate":"2026-12-01 00:00:00","status":{"discount":"FREE","discountEndTime":null,"seeders":1,"leechers":1}}}]}}`)
 				return
 			}
-			io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":null},{"torrent":{"id":2,"name":"normal","size":2,"createdDate":"2026-12-01 00:00:00","status":{"discount":"PERCENT_50","discountEndTime":"2026-12-04 00:00:00","seeders":1,"leechers":1}}}]}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"totalPages":"2","data":[{"torrent":null},{"torrent":{"id":2,"name":"normal","size":2,"createdDate":"2026-12-01 00:00:00","status":{"discount":"PERCENT_50","discountEndTime":"2026-12-04 00:00:00","seeders":1,"leechers":1}}}]}}`)
 		}
 	}))
 	defer server.Close()
@@ -352,6 +352,57 @@ func TestPostRetryRateLimit(t *testing.T) {
 			_, _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).SearchRaw(context.Background(), KeywordSearchOptions{Keyword: "test"})
 			if err == nil || !strings.Contains(err.Error(), "after 5 attempts") || !strings.Contains(err.Error(), "API error 4") || calls != 5 {
 				t.Fatalf("err=%v calls=%d, want after 5 attempts API error 4", err, calls)
+			}
+		})
+	})
+
+	t.Run("Download retries genDlToken rate limit without classifying as DownloadRefusedError", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			genCalls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "download.test" {
+					return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("d4:infod4:name1:xee")), Request: req}, nil
+				}
+				genCalls++
+				if genCalls == 1 {
+					return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":4,"message":"請求過於頻繁","data":null}`)), Request: req}, nil
+				}
+				if genCalls == 2 {
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("rate limited")), Request: req}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0,"data":"https://download.test/file.torrent?token=secret"}`)), Request: req}, nil
+			})
+			data, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).Download(context.Background(), 7)
+			if err != nil || genCalls != 3 || string(data) != "d4:infod4:name1:xee" {
+				t.Fatalf("data=%q err=%v genCalls=%d", data, err, genCalls)
+			}
+		})
+	})
+
+	t.Run("Download persistent rate limit does not return DownloadRefusedError", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			genCalls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				genCalls++
+				return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":4,"message":"請求過於頻繁","data":null}`)), Request: req}, nil
+			})
+			_, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).Download(context.Background(), 7)
+			var refused *DownloadRefusedError
+			if err == nil || errors.As(err, &refused) || genCalls != 5 {
+				t.Fatalf("err=%v refused=%v genCalls=%d", err, refused, genCalls)
+			}
+		})
+	})
+
+	t.Run("Download does not retry 502 gateway errors", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			genCalls := 0
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				genCalls++
+				return &http.Response{StatusCode: http.StatusBadGateway, Status: "502 Bad Gateway", Header: make(http.Header), Body: io.NopCloser(strings.NewReader("bad gw")), Request: req}, nil
+			})
+			if _, err := newTestClient(t, "https://mteam.test", Config{HTTPClient: &http.Client{Transport: transport}}).Download(context.Background(), 7); err == nil || genCalls != 1 {
+				t.Fatalf("err=%v genCalls=%d, want 1 attempt", err, genCalls)
 			}
 		})
 	})

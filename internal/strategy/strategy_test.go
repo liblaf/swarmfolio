@@ -275,10 +275,18 @@ func TestMissingFilesDoesNotHallucinateDiskSpace(t *testing.T) {
 	}
 
 	// With PreallocateAll=true, missing-dl also credits 0 bytes -> deleting all managed
-	// torrents still cannot restore 1 TiB if only 50 GiB real-seed exists.
+	// torrents still cannot restore 1 TiB if only 50 GiB real-seed exists,
+	// yet Prepare still returns the cleanups and reclaims so apply can relieve disk pressure.
 	cfg.PreallocateAll = true
-	if _, err := Prepare(baseNow, 950*GiB, torrents, nil, cfg); err == nil {
-		t.Fatal("expected insufficient space error when missingFiles credits 0 bytes")
+	prepShort, err := Prepare(baseNow, 950*GiB, torrents, nil, cfg)
+	if !errors.Is(err, ErrInsufficientFreeSpace) {
+		t.Fatalf("Prepare err = %v, want ErrInsufficientFreeSpace", err)
+	}
+	if len(prepShort.Cleanups) != 2 || len(prepShort.Reclaims) != 1 || prepShort.Reclaims[0].Hash != "real-seed" {
+		t.Fatalf("shortfall plan cleanups=%#v reclaims=%#v", prepShort.Cleanups, prepShort.Reclaims)
+	}
+	if prepShort.AdditionLimit != 0 || prepShort.ProjectedAvail != 1000*GiB {
+		t.Fatalf("shortfall plan limit=%d projected=%d", prepShort.AdditionLimit, prepShort.ProjectedAvail)
 	}
 }
 
