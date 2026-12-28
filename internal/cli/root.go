@@ -26,6 +26,10 @@ type options struct {
 	stdout        io.Writer
 	stderr        io.Writer
 	httpTransport http.RoundTripper
+	goos          string
+	executable    func() (string, error)
+	userConfigDir func() (string, error)
+	runCommand    func(ctx context.Context, name string, args ...string) error
 }
 
 func New(stdout, stderr io.Writer) *cobra.Command {
@@ -47,6 +51,7 @@ func newCommand(o *options) *cobra.Command {
 		o.syncCommand(),
 		o.mteamCommand(),
 		o.qbtCommand(),
+		o.serviceCommand(),
 	)
 	return cmd
 }

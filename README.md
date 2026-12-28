@@ -139,43 +139,15 @@ swarmfolio qbt add ./movie.torrent --category Movie --stopped
 
 ## ⏱️ Unattended Operation (Linux)
 
-Write `~/.config/systemd/user/swarmfolio.service`:
-
-```ini
-[Unit]
-Description=Run Swarmfolio M-Team freeleech pass
-Documentation=https://github.com/liblaf/swarmfolio
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecSearchPath=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=swarmfolio sync
-TimeoutStartSec=5m
-```
-
-Write `~/.config/systemd/user/swarmfolio.timer`:
-
-```ini
-[Unit]
-Description=Run Swarmfolio every 5 minutes
-
-[Timer]
-OnBootSec=1m
-OnUnitActiveSec=5m
-RandomizedDelaySec=10s
-Unit=swarmfolio.service
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable the timer (and run `loginctl enable-linger "$USER"` if it must run while logged out):
+Install and enable the systemd user service and timer (writes `~/.config/systemd/user/swarmfolio.{service,timer}`, runs `daemon-reload`, enables and starts `swarmfolio.timer`):
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now swarmfolio.timer
+swarmfolio service install
+```
+
+Optional flags: pass `--interval 5m` to customize `OnUnitActiveSec`, or `--config <path>` to pin a custom configuration file in `ExecStart`. Run `loginctl enable-linger "$USER"` if Swarmfolio must run while logged out, and check the schedule with:
+
+```bash
 systemctl --user list-timers swarmfolio.timer
 ```
 

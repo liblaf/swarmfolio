@@ -68,17 +68,20 @@ func TestIsInfiniteETA(t *testing.T) {
 
 func TestParseMTeamID(t *testing.T) {
 	t.Parallel()
-	for comment, want := range map[string]int64{
-		"123456":    123456,
-		"":          0,
-		"0":         0,
-		" 123":      0,
-		"mteam:123": 0,
-		"created":   0,
+	for _, tc := range []struct {
+		comment string
+		want    int64
+	}{
+		{"123456", 123456},
+		{"", 0},
+		{"0", 0},
+		{" 123", 0},
+		{"mteam:123", 0},
+		{"created", 0},
 	} {
-		got, ok := ParseMTeamID(comment)
-		if got != want || ok != (want > 0) {
-			t.Errorf("ParseMTeamID(%q) = (%d, %t), want (%d, %t)", comment, got, ok, want, want > 0)
+		got, ok := ParseMTeamID(tc.comment)
+		if got != tc.want || ok != (tc.want > 0) {
+			t.Errorf("ParseMTeamID(%q) = (%d, %t), want (%d, %t)", tc.comment, got, ok, tc.want, tc.want > 0)
 		}
 	}
 }

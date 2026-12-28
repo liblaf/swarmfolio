@@ -11,11 +11,15 @@ import (
 )
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), shutdownSignals()...)
-	defer cancel()
-	command := cli.New(os.Stdout, os.Stderr)
-	if err := command.ExecuteContext(ctx); err != nil {
+	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "swarmfolio:", err)
 		os.Exit(1)
 	}
+}
+
+func run() error {
+	ctx, cancel := signal.NotifyContext(context.Background(), shutdownSignals()...)
+	defer cancel()
+	command := cli.New(os.Stdout, os.Stderr)
+	return command.ExecuteContext(ctx)
 }

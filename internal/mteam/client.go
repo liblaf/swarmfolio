@@ -487,14 +487,15 @@ func (c *Client) doPostWithRetry(ctx context.Context, endpoint, contentType stri
 		if err == nil {
 			var payload []byte
 			payload, err = readResponse(resp)
-			if err == nil {
+			switch {
+			case err == nil:
 				if err = rateLimitError(payload); err == nil {
 					return payload, nil
 				}
 				retry = true
-			} else if resp.StatusCode == http.StatusTooManyRequests {
+			case resp.StatusCode == http.StatusTooManyRequests:
 				retry = true
-			} else if retryTransient {
+			case retryTransient:
 				switch resp.StatusCode {
 				case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 					retry = true
