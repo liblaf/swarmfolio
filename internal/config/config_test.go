@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -158,4 +159,73 @@ func TestLoadFromFile(t *testing.T) {
 	if got.Path != path || got.Strategy.MinFreeBytes != 2<<40 {
 		t.Fatalf("Load = %#v", got)
 	}
+}
+
+func TestDefaultPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if got, want := DefaultPathIn(dir), filepath.Join(dir, "liblaf", "swarmfolio", "config.toml"); got != want {
+		t.Fatalf("DefaultPathIn(%q) = %q, want %q", dir, got, want)
+	}
+	userConfigDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Skipf("os.UserConfigDir unavailable: %v", err)
+	}
+	got, err := DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(userConfigDir, "liblaf", "swarmfolio", "config.toml")
+	if got != want {
+		t.Fatalf("DefaultPath() = %q, want %q", got, want)
+	}
+}
+
+func TestLoadDefaultPath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("XDG default path resolution test is Linux-specific")
+	}
+
+	t.Run("HOME fallback", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", "")
+
+		wantPath := filepath.Join(home, ".config", "liblaf", "swarmfolio", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(wantPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wantPath, []byte("[mteam]\napi-key = \"home-secret\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Path != wantPath || got.MTeam.APIKey != "home-secret" {
+			t.Fatalf("Load(\"\") = %#v, want path %q", got, wantPath)
+		}
+	})
+
+	t.Run("XDG_CONFIG_HOME override", func(t *testing.T) {
+		xdg := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+
+		wantPath := filepath.Join(xdg, "liblaf", "swarmfolio", "config.toml")
+		if err := os.MkdirAll(filepath.Dir(wantPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wantPath, []byte("[mteam]\napi-key = \"xdg-secret\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Path != wantPath || got.MTeam.APIKey != "xdg-secret" {
+			t.Fatalf("Load(\"\") = %#v, want path %q", got, wantPath)
+		}
+	})
 }

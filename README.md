@@ -66,7 +66,7 @@ Swarmfolio targets qBittorrent 5.2+ (which exposes `comment` and `popularity` in
 
 ## ⚙️ Configuration
 
-Create `~/.config/swarmfolio/config.toml` (or your OS config directory per Go's `os.UserConfigDir`, or pass `--config <path>`):
+Create `~/.config/liblaf/swarmfolio/config.toml` (or `liblaf/swarmfolio/config.toml` under your OS config directory per Go's `os.UserConfigDir`, or pass `--config <path>`):
 
 ```toml
 [mteam]

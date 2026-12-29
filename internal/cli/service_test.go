@@ -93,7 +93,7 @@ func TestServiceInstallDefaultConfigAndReinstall(t *testing.T) {
 	t.Parallel()
 	configDir := t.TempDir()
 	binPath := filepath.Join(t.TempDir(), "swarmfolio")
-	cfgPath := filepath.Join(configDir, "swarmfolio", "config.toml")
+	cfgPath := filepath.Join(configDir, "liblaf", "swarmfolio", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 		t.Fatal(err)
 	}

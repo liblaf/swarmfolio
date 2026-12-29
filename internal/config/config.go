@@ -100,12 +100,17 @@ type fileAdd struct {
 	MaxDownloading        *int     `toml:"max-downloading"`
 }
 
+// DefaultPathIn returns the default config file path under configDir.
+func DefaultPathIn(configDir string) string {
+	return filepath.Join(configDir, "liblaf", "swarmfolio", "config.toml")
+}
+
 func DefaultPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve config directory: %w", err)
 	}
-	return filepath.Join(dir, "swarmfolio", "config.toml"), nil
+	return DefaultPathIn(dir), nil
 }
 
 func Load(path string) (Settings, error) {

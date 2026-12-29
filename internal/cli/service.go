@@ -73,7 +73,7 @@ func (o *options) installService(ctx context.Context, intervalRaw string) error 
 
 	configPathToLoad := o.configPath
 	if configPathToLoad == "" {
-		configPathToLoad = filepath.Join(configDir, "swarmfolio", "config.toml")
+		configPathToLoad = config.DefaultPathIn(configDir)
 	}
 	if _, err := config.Load(configPathToLoad); err != nil {
 		return err
