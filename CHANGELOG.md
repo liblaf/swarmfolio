@@ -9,6 +9,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Conventional Changelog](https://github.com/conventional-changelog/conventional-changelog-config-spec/blob/master/versions/2.2.0/README.md),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.7.0](https://github.com/liblaf/swarmfolio/releases/tag/v0.7.0) - 2026-12-29
+
+### 💥 BREAKING CHANGES
+
+- **(config)** **\[breaking\]** move default config under liblaf/swarmfolio - [f391f52](https://github.com/liblaf/swarmfolio/commit/f391f524e879f589963b8d40c0dadb950ca68302) by [@liblaf](https://github.com/liblaf)
+
+### ✨ Features
+
+- **(config)** **\[breaking\]** move default config under liblaf/swarmfolio - [f391f52](https://github.com/liblaf/swarmfolio/commit/f391f524e879f589963b8d40c0dadb950ca68302) by [@liblaf](https://github.com/liblaf)
+
+### ❤️ Contributors
+
+- [@liblaf](https://github.com/liblaf)
+- [@pre-commit-ci\[bot\]](https://github.com/apps/pre-commit-ci) made their first contribution in [\#8](https://github.com/liblaf/swarmfolio/pull/8)
+
 ## [v0.6.0](https://github.com/liblaf/swarmfolio/releases/tag/v0.6.0) - 2026-12-28
 
 ### 💥 BREAKING CHANGES
@@ -26,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ❤️ Contributors
 
+- [@liblaf-ci\[bot\]](https://github.com/apps/liblaf-ci) made their first contribution in [\#41](https://github.com/liblaf/swarmfolio/pull/41)
 - [@liblaf](https://github.com/liblaf)
 
 ## [v0.5.0](https://github.com/liblaf/swarmfolio/releases/tag/v0.5.0) - 2026-12-06
